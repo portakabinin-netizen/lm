@@ -115,6 +115,12 @@ app.use("/api/setting", setting);
 app.use("/api/service", UserCorpRouter);
 app.use("/api/finance", FinanceRouter);
 
+// 🌐 CLOUDFLARE UNIQUE VISITORS API (Public, Cached, High Resilience)
+const { router: uniqueVisitorsRouter } = require("./routes/uniqueVisitors");
+app.use("/api/unique-visitors", uniqueVisitorsRouter);
+app.use("/backend/unique-visitors", uniqueVisitorsRouter);
+app.use("/unique-visitors", uniqueVisitorsRouter);
+
 // 🚀 LEGACY DASHBOARD ADAPTER ROUTES
 app.use("/api/payment", require("./routes/paymentRouter"));
 app.use("/api/staff", require("./routes/staffRouter"));
