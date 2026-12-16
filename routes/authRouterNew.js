@@ -31,6 +31,8 @@ router.post("/check-unique", authController.checkUnique);
 router.post("/register", validateAuth, authController.register);
 router.post("/login", validateAuth, authController.login);
 router.post("/unregistered-login", authController.unregisteredLogin);
+router.post("/vendor-register", authController.vendorRegister);
+router.post("/vendor-login", authController.vendorLogin);
 router.post("/verify-identity",validateAuth,authController.verifyIdentity);
 router.post("/reset-password", authController.resetPassword);
 

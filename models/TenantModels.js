@@ -22,6 +22,8 @@ profileMasterSchema.set('collection', 'profileMaster');
 const productSubSchema = new mongoose.Schema(
   {
     productName: { type: String, required: true, trim: true },
+    brand: { type: String, trim: true, default: '' },
+    itemCode: { type: String, trim: true, default: '' },
     description: { type: String, trim: true },
     hsn_sac: { type: String, trim: true },
     UoM: { type: String, default: 'PCS' },
@@ -40,6 +42,7 @@ const categorySchema = new mongoose.Schema(
     categoryName: { type: String, required: true, trim: true },
     name: { type: String, trim: true },
     hsn_sac: { type: String, trim: true },
+    tax_rate: { type: Number, default: 18 },
     description: { type: String, trim: true },
     products: { type: [productSubSchema], default: [] },
   },
@@ -58,6 +61,12 @@ const vendorRateSchema = new mongoose.Schema(
     buyPrice: { type: Number, default: 0 },
     salePrice: { type: Number, default: 0 },
     UoM: { type: String, default: 'PCS' },
+    // Panel Matrix Metadata (optional, used by web Vendor Rate Portal)
+    brand: { type: String, trim: true },
+    panelType: { type: String, trim: true },
+    variant: { type: String, trim: true },
+    coilThickness: { type: String, trim: true },
+    coreThickness: { type: Number },
   },
   { timestamps: true }
 );
@@ -65,12 +74,17 @@ const vendorRateSchema = new mongoose.Schema(
 const productSchema = new mongoose.Schema(
   {
     name: { type: String, required: true, trim: true },
+    brand: { type: String, trim: true, default: '' },
+    itemCode: { type: String, trim: true, default: '' },
     categoryId: { type: mongoose.Schema.Types.ObjectId, ref: 'Categories' },
     categoryName: { type: String, trim: true },
     hsn_sac: { type: String, trim: true },
+    tax_rate: { type: Number, default: 18 },
     unit: { type: String, trim: true, default: 'PCS' },
     description: { type: String, trim: true },
     standardRate: { type: Number, default: 0 },
+    buyPrice: { type: Number, default: 0 },
+    salePrice: { type: Number, default: 0 },
     active: { type: Boolean, default: true },
   },
   { timestamps: true }
@@ -91,6 +105,10 @@ const partySchema = new mongoose.Schema(
     type: { type: String, enum: ['Client', 'Supplier'], required: true },
     active: { type: Boolean, default: true },
     ledgerId: { type: mongoose.Schema.Types.ObjectId, ref: 'Ledgers' },
+    // Vendor Portal credentials & catalog preferences (optional)
+    passwordHash: { type: String, select: false },
+    productsSold: { type: [String], default: [] },
+    coilBrands: { type: [String], default: [] },
   },
   { timestamps: true }
 );

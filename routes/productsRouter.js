@@ -5,6 +5,7 @@ const upload = multer({ storage: multer.memoryStorage() });
 const productController = require('../controller/productController');
 
 // ── Categories ─────────────────────────────────────────────────────────────
+router.get('/hsn-lookup', productController.lookupHsnGst);
 router.get('/category', productController.getCategories);
 router.post('/category/add', productController.addCategory);
 router.get('/category/single/:categoryId', productController.getCategoryById);
@@ -20,6 +21,7 @@ router.delete('/:categoryId/:productId', productController.deleteProduct);
 router.post('/rate/add', productController.addVendorRates);
 router.get('/rate/vendor/:vendorId', productController.getVendorRatesById);
 router.get('/rate/vendor/:vendorId/category/:categoryId', productController.getVendorRatesByCategory);
+router.delete('/rate/vendor/:vendorId', productController.deleteVendorRates);
 
 // ── Bulk Upload ────────────────────────────────────────────────────────────
 router.get('/bulk-upload/template', productController.generateTemplate);

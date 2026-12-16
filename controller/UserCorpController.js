@@ -1465,14 +1465,27 @@ exports.manageCatalog = {
       const workbook = new ExcelJS.Workbook();
       await workbook.xlsx.load(req.file.buffer);
       const sheet = workbook.getWorksheet(1);
+      const normKey = (s) => String(s || '').trim().replace(/\s+/g, ' ').toLowerCase();
+      const existing = await Products.find({}).lean();
+      const seen = new Set(existing.map((it) => `${normKey(it.categoryName)}|${normKey(it.brand)}|${normKey(it.name)}`));
       const products = [];
+      let skipped = 0;
+
       sheet.eachRow((row, rowNumber) => {
         if (rowNumber > 1) {
-          const category = row.getCell(1).value;
-          const name = row.getCell(2).value;
+          const category = String(row.getCell(1).value || '').trim().replace(/\s+/g, ' ');
+          const name = String(row.getCell(2).value || '').trim().replace(/\s+/g, ' ');
+          const brand = String(row.getCell(6).value || '').trim().replace(/\s+/g, ' ');
           if (name) {
+            const key = `${normKey(category)}|${normKey(brand)}|${normKey(name)}`;
+            if (seen.has(key)) {
+              skipped++;
+              return;
+            }
+            seen.add(key);
             products.push({
               name,
+              brand,
               categoryName: category,
               description: row.getCell(3).value || '',
               unit: row.getCell(4).value || 'PCS',
@@ -1481,8 +1494,8 @@ exports.manageCatalog = {
           }
         }
       });
-      await Products.insertMany(products);
-      res.json({ success: true, message: 'Bulk upload completed' });
+      if (products.length) await Products.insertMany(products);
+      res.json({ success: true, message: `Bulk upload completed: ${products.length} added, ${skipped} duplicate(s) skipped.` });
     } catch (err) {
       res.status(500).json({ success: false, message: err.message });
     }
@@ -1494,14 +1507,68 @@ exports.manageProducts = {
   create: async (req, res) => {
     try {
       const { Products } = req.tenantModels;
-      const prod = new Products(req.body);
+      const normKey = (s) => String(s || '').trim().replace(/\s+/g, ' ').toLowerCase();
+      const cleanName = String(req.body.name || '').trim().replace(/\s+/g, ' ');
+      const cleanBrand = String(req.body.brand || '').trim().replace(/\s+/g, ' ');
+      if (!cleanName) return res.status(400).json({ success: false, message: 'Item name is required.' });
+
+      const catKey = normKey(req.body.categoryName || '');
+      const existing = await Products.find({}).lean();
+      const dup = existing.find((it) => {
+        const sameCat = req.body.categoryId
+          ? (String(it.categoryId || '') === String(req.body.categoryId) || (catKey && normKey(it.categoryName) === catKey))
+          : (normKey(it.categoryName) === catKey);
+        return sameCat && normKey(it.brand) === normKey(cleanBrand) && normKey(it.name) === normKey(cleanName);
+      });
+      if (dup) {
+        const lbl = cleanBrand ? `${dup.name} (${cleanBrand})` : dup.name;
+        return res.status(409).json({
+          success: false,
+          message: `Item "${lbl}" already exists in "${dup.categoryName || 'this category'}".`,
+        });
+      }
+
+      const prod = new Products({ ...req.body, name: cleanName, brand: cleanBrand });
       await prod.save();
       res.status(201).json({ success: true, data: prod });
     } catch (err) {
       res.status(500).json({ success: false, message: err.message });
     }
   },
-  update: (req, res) => manageSpoke.update(req, res, 'Products'),
+  update: async (req, res) => {
+    try {
+      const { Products } = req.tenantModels;
+      const normKey = (s) => String(s || '').trim().replace(/\s+/g, ' ').toLowerCase();
+      const current = await Products.findById(req.params.id);
+      if (!current) return res.status(404).json({ success: false, message: 'Item not found' });
+
+      const cleanName = req.body.name !== undefined ? String(req.body.name).trim().replace(/\s+/g, ' ') : current.name;
+      const cleanBrand = req.body.brand !== undefined ? String(req.body.brand).trim().replace(/\s+/g, ' ') : (current.brand || '');
+      const catId = req.body.categoryId !== undefined ? req.body.categoryId : current.categoryId;
+      const catKey = normKey(req.body.categoryName !== undefined ? req.body.categoryName : (current.categoryName || ''));
+
+      const existing = await Products.find({ _id: { $ne: current._id } }).lean();
+      const dup = existing.find((it) => {
+        const sameCat = catId
+          ? (String(it.categoryId || '') === String(catId) || (catKey && normKey(it.categoryName) === catKey))
+          : (normKey(it.categoryName) === catKey);
+        return sameCat && normKey(it.brand) === normKey(cleanBrand) && normKey(it.name) === normKey(cleanName);
+      });
+      if (dup) {
+        const lbl = cleanBrand ? `${dup.name} (${cleanBrand})` : dup.name;
+        return res.status(409).json({ success: false, message: `Item "${lbl}" already exists in this category.` });
+      }
+
+      const updated = await Products.findByIdAndUpdate(
+        req.params.id,
+        { ...req.body, name: cleanName, brand: cleanBrand },
+        { new: true }
+      );
+      res.json({ success: true, data: updated });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  },
   delete: (req, res) => manageSpoke.delete(req, res, 'Products'),
 };
 

@@ -341,10 +341,19 @@ exports.login = async (req, res) => {
         const cleanMobile = String(mobile || "").replace(/\D/g, "").slice(-10);
         const user = await userMaster.findOne({ userMobile: cleanMobile, userActive: true });
 
-        if (!user || !user.userPassword) return res.status(401).json({ success: false, message: "Invalid credentials" });
+        if (!user || !user.userPassword) {
+            // Fallback: check tenant Parties (type: 'Supplier') for Vendor Portal password login
+            const vendorResp = await tryVendorPasswordLogin(req, cleanMobile, password);
+            if (vendorResp) return res.json(vendorResp);
+            return res.status(401).json({ success: false, message: "Invalid credentials" });
+        }
 
         const isMatch = await bcrypt.compare(password, user.userPassword);
-        if (!isMatch) return res.status(401).json({ success: false, message: "Invalid credentials" });
+        if (!isMatch) {
+            const vendorResp = await tryVendorPasswordLogin(req, cleanMobile, password);
+            if (vendorResp) return res.json(vendorResp);
+            return res.status(401).json({ success: false, message: "Invalid credentials" });
+        }
 
         const list = user.accessCorporate || [];
         if (list.length === 0) return res.status(403).json({ success: false, message: "User not linked with any corporate" });
@@ -389,6 +398,218 @@ exports.login = async (req, res) => {
         });
     } catch (err) {
         console.error("Login Error:", err.message);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+};
+
+const DEFAULT_VENDOR_TENANT_DB = process.env.DEFAULT_TENANT_DB || "41414546483437393441";
+
+async function resolveVendorTenantContext(req) {
+    const dbConnector = require("../utils/dbConnector");
+    const { getTenantModels } = require("../models/TenantModels");
+    const dbName = String(
+        req.headers["x-tenant-id"] ||
+        req.body?.dbName ||
+        req.query?.dbName ||
+        DEFAULT_VENDOR_TENANT_DB
+    ).trim();
+    const conn = await dbConnector.getTenantConnection(dbName);
+    const models = getTenantModels(conn);
+    let corporateName = "";
+    try {
+        const profile = await models.ProfileMaster.findOne({}).lean();
+        corporateName = profile?.corporateName || "";
+    } catch (_) {}
+    if (!corporateName) {
+        try {
+            const owner = await userMaster.findOne({ "accessCorporate.dbName": dbName }).lean();
+            const link = owner?.accessCorporate?.find((c) => c.dbName === dbName);
+            corporateName = link?.corporateName || "portakabin.in";
+        } catch (_) {
+            corporateName = "portakabin.in";
+        }
+    }
+    return { dbName, models, corporateName };
+}
+
+function buildVendorAuthPayload(vendor, dbName, corporateName, cleanMobile) {
+    const token = jwt.sign({
+        userId: String(vendor._id),
+        userRole: "Vendor",
+        corporateId: dbName,
+        dbName,
+        corporateName,
+        userEmail: vendor.email || "",
+        userDisplayName: vendor.name,
+        ownMobile: cleanMobile,
+        isVendorPortal: true,
+        accessAllow: true
+    }, process.env.JWT_SECRET, { expiresIn: "90d" });
+
+    return {
+        success: true,
+        token,
+        userSession: {
+            token,
+            userId: String(vendor._id),
+            userRole: "Vendor",
+            corporateId: dbName,
+            dbName,
+            corporateName,
+            userDisplayName: vendor.name,
+            name: vendor.name,
+            mobile: vendor.mobile || cleanMobile,
+            email: vendor.email || "",
+            isVendorPortal: true,
+            accessAllow: true
+        }
+    };
+}
+
+async function tryVendorPasswordLogin(req, cleanMobile, password) {
+    try {
+        const { dbName, models, corporateName } = await resolveVendorTenantContext(req);
+        const mobileRegex = new RegExp(cleanMobile.slice(-10).split("").join("\\D*") + "\\D*$");
+        const vendor = await models.Parties.findOne({
+            mobile: mobileRegex,
+            type: "Supplier",
+            active: { $ne: false }
+        }).select("+passwordHash");
+        if (!vendor || !vendor.passwordHash) return null;
+        const ok = await bcrypt.compare(password, vendor.passwordHash);
+        if (!ok) return null;
+        return buildVendorAuthPayload(vendor, dbName, corporateName, cleanMobile);
+    } catch (err) {
+        console.warn("Vendor password login lookup notice:", err.message);
+        return null;
+    }
+}
+
+exports.vendorLogin = async (req, res) => {
+    try {
+        const { mobile, password } = req.body;
+        if (!mobile || !password) {
+            return res.status(400).json({ success: false, message: "Mobile and password required" });
+        }
+        const cleanMobile = String(mobile).replace(/\D/g, "").slice(-10);
+        if (!/^[6-9]\d{9}$/.test(cleanMobile)) {
+            return res.status(400).json({ success: false, message: "Enter a valid 10-digit mobile number." });
+        }
+        const payload = await tryVendorPasswordLogin(req, cleanMobile, password);
+        if (!payload) {
+            return res.status(401).json({ success: false, message: "Invalid vendor mobile or password." });
+        }
+        return res.json(payload);
+    } catch (err) {
+        console.error("Vendor Login Error:", err.message);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+};
+
+exports.vendorRegister = async (req, res) => {
+    try {
+        const {
+            name,
+            vendorName,
+            contact_person,
+            contactPerson,
+            mobile,
+            mobileNo,
+            email,
+            gst,
+            vendorGST,
+            pan,
+            vendorPAN,
+            billingAddress,
+            password,
+            productsSold,
+        } = req.body;
+
+        const cleanName = String(name || vendorName || "").trim();
+        const cleanMobile = String(mobile || mobileNo || "").replace(/\D/g, "").slice(-10);
+        if (!cleanName) {
+            return res.status(400).json({ success: false, message: "Vendor / company name is required." });
+        }
+        if (!/^[6-9]\d{9}$/.test(cleanMobile)) {
+            return res.status(400).json({ success: false, message: "Enter a valid 10-digit mobile number." });
+        }
+        if (!password || String(password).length < 6) {
+            return res.status(400).json({ success: false, message: "Password must be at least 6 characters." });
+        }
+
+        const { dbName, models, corporateName } = await resolveVendorTenantContext(req);
+        const mobileRegex = new RegExp(cleanMobile.slice(-10).split("").join("\\D*") + "\\D*$");
+
+        let vendor = await models.Parties.findOne({
+            mobile: mobileRegex,
+            type: "Supplier"
+        }).select("+passwordHash");
+
+        if (vendor && vendor.passwordHash) {
+            return res.status(409).json({
+                success: false,
+                message: "This mobile number is already registered as a Vendor. Please login."
+            });
+        }
+
+        const passwordHash = await bcrypt.hash(String(password), 10);
+        const normalizedAddr = typeof billingAddress === "object" && billingAddress
+            ? billingAddress
+            : { line1: String(req.body.vendorAddress || "").trim(), city: String(req.body.vendorCity || "").trim() };
+
+        if (vendor) {
+            // Existing supplier in Parties without portal password -> claim account cleanly
+            if (!vendor.name) vendor.name = cleanName;
+            if (contact_person || contactPerson) vendor.contact_person = String(contact_person || contactPerson).trim();
+            if (email) vendor.email = String(email).trim().toLowerCase();
+            if (gst || vendorGST) vendor.gst = String(gst || vendorGST).trim().toUpperCase();
+            if (pan || vendorPAN) vendor.pan = String(pan || vendorPAN).trim().toUpperCase();
+            if (Object.values(normalizedAddr).some(Boolean)) {
+                vendor.billingAddress = { ...(vendor.billingAddress || {}), ...normalizedAddr };
+            }
+            if (Array.isArray(productsSold) && productsSold.length) vendor.productsSold = productsSold;
+            vendor.passwordHash = passwordHash;
+            vendor.active = true;
+            await vendor.save();
+        } else {
+            vendor = new models.Parties({
+                name: cleanName,
+                contact_person: String(contact_person || contactPerson || cleanName).trim(),
+                mobile: cleanMobile,
+                email: email ? String(email).trim().toLowerCase() : "",
+                gst: String(gst || vendorGST || "").trim().toUpperCase(),
+                pan: String(pan || vendorPAN || "").trim().toUpperCase(),
+                billingAddress: normalizedAddr,
+                type: "Supplier",
+                active: true,
+                passwordHash,
+                productsSold: Array.isArray(productsSold) ? productsSold : [],
+            });
+            await vendor.save();
+
+            // Auto-create Sundry Creditors ledger (same as UserCorpController.manageSuppliers)
+            try {
+                const FinanceController = require("./FinanceController");
+                const ledger = await FinanceController.ensureLedgerFolioInternal(models, {
+                    ledgerName: vendor.name,
+                    groupName: "Sundry Creditors",
+                    parentGroup: "Current Liabilities",
+                    refId: vendor._id,
+                    refType: "Vendor",
+                    nature: "Cr",
+                });
+                if (ledger) {
+                    vendor.ledgerId = ledger._id;
+                    await vendor.save();
+                }
+            } catch (ledgerErr) {
+                console.warn("Vendor auto-ledger warning:", ledgerErr.message);
+            }
+        }
+
+        return res.status(201).json(buildVendorAuthPayload(vendor, dbName, corporateName, cleanMobile));
+    } catch (err) {
+        console.error("Vendor Register Error:", err.message);
         return res.status(500).json({ success: false, message: err.message });
     }
 };
@@ -690,9 +911,28 @@ exports.checkUnique = async (req, res) => {
     try {
         const { userMobile, userAadhar } = req.body;
         let exists = false;
-        if (userMobile) exists = await userMaster.exists({ userMobile });
-        else if (userAadhar) exists = await userMaster.exists({ userAadhar });
-        return res.json({ exists: Boolean(exists) });
+        let vendorRegistered = false;
+        let vendorInDirectory = false;
+        if (userMobile) {
+            const clean = String(userMobile).replace(/\D/g, "").slice(-10);
+            exists = await userMaster.exists({ userMobile: clean });
+            if (!exists && /^[6-9]\d{9}$/.test(clean)) {
+                try {
+                    const { models } = await resolveVendorTenantContext(req);
+                    const mobileRegex = new RegExp(clean.split("").join("\\D*") + "\\D*$");
+                    const v = await models.Parties.findOne({ mobile: mobileRegex, type: "Supplier", active: { $ne: false } })
+                        .select("+passwordHash")
+                        .lean();
+                    if (v) {
+                        vendorInDirectory = true;
+                        vendorRegistered = Boolean(v.passwordHash);
+                    }
+                } catch (_) {}
+            }
+        } else if (userAadhar) {
+            exists = await userMaster.exists({ userAadhar });
+        }
+        return res.json({ exists: Boolean(exists), vendorRegistered, vendorInDirectory });
     } catch (err) { return res.status(500).json({ error: err.message }); }
 };
 

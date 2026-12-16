@@ -1,11 +1,171 @@
 const ExcelJS = require('exceljs');
 const mongoose = require('mongoose');
+const https = require('https');
+
+// Built-in HSN/SAC (minimum 6/8-digit) -> GST Rate reference
+const CURATED_HSN_GST = [
+  { hsn: '94069010', gst_rate: 18, description: 'Prefabricated buildings / Portable cabins / Site offices', keywords: ['prefab', 'portakabin', 'cabin', 'house', 'office', 'guard', 'building', 'toilet', 'container'] },
+  { hsn: '73089090', gst_rate: 18, description: 'Structures & parts of iron/steel; PUF/sandwich panels & MS trusses', keywords: ['puf', 'pir', 'panel', 'roof', 'wall', 'sandwich', 'structure', 'truss', 'steel', 'camlock', 'shed', 'peb', 'ms pipe'] },
+  { hsn: '39211390', gst_rate: 18, description: 'Cellular polyurethane (PUF/PIR) foam insulation sheets & boards', keywords: ['puf', 'pir', 'polyurethane', 'foam', 'insulation'] },
+  { hsn: '39211100', gst_rate: 18, description: 'Cellular polystyrene (EPS / Thermocol) insulation sheets', keywords: ['eps', 'thermocol', 'polystyrene', 'sheet', 'core'] },
+  { hsn: '39209999', gst_rate: 18, description: 'PVC sheets, strips & non-cellular plastic panels', keywords: ['pvc', 'plastic', 'acrylic', 'polycarbonate'] },
+  { hsn: '39259090', gst_rate: 18, description: 'Builders ware of plastics (FRP/PVC cabins, doors, windows, sanitary tanks)', keywords: ['frp', 'fiberglass', 'door', 'window'] },
+  { hsn: '72107000', gst_rate: 18, description: 'Flat-rolled steel clad/plated/coated & painted (PPGI / PPGL / GI coils)', keywords: ['coil', 'ppgi', 'ppgl', 'galvanized', 'jsw', 'tata', 'apollo', 'amns', 'sail', 'gl sheet'] },
+  { hsn: '72169990', gst_rate: 18, description: 'Angles, shapes & sections of iron or non-alloy steel', keywords: ['angle', 'channel', 'beam', 'purlin'] },
+  { hsn: '73066100', gst_rate: 18, description: 'Tubes, pipes & hollow profiles of iron/steel (MS square/rectangular tubes)', keywords: ['pipe', 'tube', 'hollow'] },
+  { hsn: '73181400', gst_rate: 18, description: 'Self-tapping screws, bolts, nuts, rivets & fasteners', keywords: ['screw', 'bolt', 'nut', 'fastener', 'hardware', 'rivet'] },
+  { hsn: '76101000', gst_rate: 18, description: 'Aluminium structures, doors, windows, frames & extrusion profiles', keywords: ['aluminium', 'aluminum', 'sliding', 'glazing'] },
+  { hsn: '68061000', gst_rate: 18, description: 'Slag wool, rock wool & mineral wools (acoustic/thermal insulation)', keywords: ['rockwool', 'rock wool', 'glasswool', 'mineral wool', 'acoustic'] },
+  { hsn: '68118200', gst_rate: 18, description: 'Cellulose fibre-cement sheets, boards & Aerocon wall panels', keywords: ['fibre cement', 'fiber cement', 'bison', 'aerocon', 'cement board'] },
+  { hsn: '25232910', gst_rate: 28, description: 'Portland cement, ordinary grey & hydraulic cements', keywords: ['cement'] },
+  { hsn: '84158210', gst_rate: 28, description: 'Split / packaged air conditioning machines & HVAC clean room chillers', keywords: ['ac', 'hvac', 'air condition', 'chiller', 'cooling'] },
+  { hsn: '85369090', gst_rate: 18, description: 'Electrical switches, sockets, MCB distribution boxes & relays', keywords: ['electrical', 'switch', 'socket', 'mcb', 'panel board'] },
+  { hsn: '85444999', gst_rate: 18, description: 'Insulated wires, cables & electrical conductors', keywords: ['wire', 'cable', 'wiring'] },
+  { hsn: '32089090', gst_rate: 18, description: 'Paints, enamels, primers & industrial epoxy coatings', keywords: ['paint', 'primer', 'epoxy', 'coating'] },
+  { hsn: '44123990', gst_rate: 18, description: 'Plywood, veneered panels & laminated wood / wooden flooring', keywords: ['plywood', 'ply', 'wood', 'pinewood', 'floor'] },
+  { hsn: '995411', gst_rate: 18, description: 'SAC: Construction, erection, fabrication & installation services', keywords: ['install', 'erection', 'fabrication', 'service', 'labour', 'contract'] },
+  { hsn: '997319', gst_rate: 18, description: 'SAC: Leasing / rental services without operator', keywords: ['rental', 'lease', 'hire'] },
+];
+
+let cachedOnlineHsnList = null;
+let cachedOnlineHsnAt = 0;
+
+function fetchJsonUrl(url, timeoutMs = 3500) {
+  return new Promise((resolve, reject) => {
+    const req = https.get(url, { headers: { 'User-Agent': 'HiBiz-ERP/1.0' } }, (resp) => {
+      if (resp.statusCode >= 300 && resp.statusCode < 400 && resp.headers.location) {
+        return fetchJsonUrl(resp.headers.location, timeoutMs).then(resolve).catch(reject);
+      }
+      if (resp.statusCode !== 200) {
+        resp.resume();
+        return reject(new Error(`HTTP ${resp.statusCode}`));
+      }
+      let raw = '';
+      resp.on('data', (c) => { raw += c; });
+      resp.on('end', () => {
+        try { resolve(JSON.parse(raw)); } catch (e) { reject(e); }
+      });
+    });
+    req.setTimeout(timeoutMs, () => { req.destroy(new Error('Timeout')); });
+    req.on('error', reject);
+  });
+}
+
+async function getOnlineHsnDataset() {
+  const ttlMs = 1000 * 60 * 60 * 12; // 12h cache
+  if (cachedOnlineHsnList && (Date.now() - cachedOnlineHsnAt) < ttlMs) {
+    return { list: cachedOnlineHsnList, source: 'internet-cache' };
+  }
+  const urls = [
+    'https://cdn.jsdelivr.net/gh/crusher95/hsn-sac-gst-json@master/hsn_all.json',
+    'https://raw.githubusercontent.com/crusher95/hsn-sac-gst-json/master/hsn_all.json',
+  ];
+  for (const u of urls) {
+    try {
+      const data = await fetchJsonUrl(u, 3800);
+      const arr = Array.isArray(data) ? data : (Array.isArray(data?.data) ? data.data : []);
+      if (arr.length) {
+        cachedOnlineHsnList = arr.map((x) => ({
+          hsn: String(x.hsn || x.code || x.HSN || x.sac || '').trim(),
+          gst_rate: x.gst_rate != null ? Number(x.gst_rate) : (x.rate != null ? Number(x.rate) : null),
+          description: String(x.description || x.desc || x.name || '').trim(),
+        })).filter((x) => x.hsn);
+        cachedOnlineHsnAt = Date.now();
+        return { list: cachedOnlineHsnList, source: u };
+      }
+    } catch (_) {}
+  }
+  return { list: [], source: 'offline' };
+}
+
+function parseGstRateVal(val, fallback = 18) {
+  if (val === undefined || val === null || val === '') return fallback;
+  const num = Number(val);
+  return isNaN(num) || num < 0 || num > 100 ? fallback : num;
+}
+
+function inferGstForHsn(hsn, fallback = 18) {
+  const clean = String(hsn || '').replace(/\s+/g, '');
+  if (!clean) return fallback;
+  const hit = CURATED_HSN_GST.find((x) => clean.startsWith(x.hsn) || x.hsn.startsWith(clean));
+  return hit ? hit.gst_rate : fallback;
+}
+
+exports.lookupHsnGst = async (req, res) => {
+  try {
+    const q = String(req.query.q || '').trim().toLowerCase();
+    const hsnQ = String(req.query.hsn || '').trim().replace(/\s+/g, '');
+    const results = [];
+    const seen = new Set();
+
+    // 1. Check curated exact/keyword matches first (always >= 6 digits)
+    CURATED_HSN_GST.forEach((item) => {
+      if (item.hsn.replace(/\D/g, '').length < 6) return;
+      const matchHsn = hsnQ && (item.hsn.startsWith(hsnQ) || hsnQ.startsWith(item.hsn));
+      const matchQ = q && (
+        item.hsn.toLowerCase().includes(q) ||
+        item.description.toLowerCase().includes(q) ||
+        item.keywords.some((kw) => q.includes(kw) || kw.includes(q))
+      );
+      if (matchHsn || matchQ || (!q && !hsnQ)) {
+        if (!seen.has(item.hsn)) {
+          seen.add(item.hsn);
+          results.push({ hsn: item.hsn, gst_rate: item.gst_rate, description: item.description, origin: 'standard' });
+        }
+      }
+    });
+
+    // 2. If internet is connected, also search online HSN/GST JSON dataset (strictly >= 6 digits)
+    let onlineSource = 'offline';
+    const online = await getOnlineHsnDataset();
+    if (online.list.length) {
+      onlineSource = online.source;
+      for (const item of online.list) {
+        if (results.length >= 15) break;
+        const cleanDigits = String(item.hsn || '').replace(/\D/g, '');
+        if (cleanDigits.length < 6) continue;
+        if (seen.has(item.hsn)) continue;
+        const matchHsn = hsnQ && item.hsn.startsWith(hsnQ);
+        const matchQ = q && (item.hsn.toLowerCase().includes(q) || item.description.toLowerCase().includes(q));
+        if (matchHsn || matchQ) {
+          seen.add(item.hsn);
+          results.push({
+            hsn: item.hsn,
+            gst_rate: item.gst_rate != null ? item.gst_rate : inferGstForHsn(item.hsn, 18),
+            description: item.description || `HSN ${item.hsn}`,
+            origin: 'internet',
+          });
+        }
+      }
+    }
+
+    res.json({
+      success: true,
+      online: onlineSource !== 'offline',
+      source: onlineSource,
+      results: results.slice(0, 15),
+    });
+  } catch (err) {
+    res.json({ success: true, online: false, source: 'fallback', results: [] });
+  }
+};
 
 // Helper to ensure valid tenant models
 const getModels = (req) => {
   if (!req.tenantModels) throw new Error('Tenant database not initialized for this request.');
   return req.tenantModels;
 };
+
+function normCatalogKey(val) {
+  return String(val || '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+async function findCategoryByNormalizedName(Categories, rawName) {
+  const targetKey = normCatalogKey(rawName);
+  if (!targetKey) return null;
+  const all = await Categories.find({});
+  return all.find((c) => normCatalogKey(c.categoryName || c.name) === targetKey) || null;
+}
 
 /* ── CATEGORIES ───────────────────────────────────────────────────────────── */
 exports.getCategories = async (req, res) => {
@@ -33,15 +193,23 @@ exports.getCategoryById = async (req, res) => {
 exports.addCategory = async (req, res) => {
   try {
     const { Categories } = getModels(req);
-    const categoryName = (req.body.categoryName || req.body.name || '').trim();
+    const categoryName = (req.body.categoryName || req.body.name || '').trim().replace(/\s+/g, ' ');
     const hsn_sac = (req.body.hsn_sac || '').trim();
+    const rawTax = req.body.tax_rate ?? req.body.gst_rate ?? req.body.gstRate;
+    const tax_rate = parseGstRateVal(rawTax, inferGstForHsn(hsn_sac, 18));
 
     if (!categoryName) return res.status(400).json({ error: 'Category name is required' });
+
+    const dup = await findCategoryByNormalizedName(Categories, categoryName);
+    if (dup) {
+      return res.status(409).json({ error: `Category "${dup.categoryName || categoryName}" already exists.` });
+    }
 
     const newCat = new Categories({
       categoryName,
       name: categoryName,
       hsn_sac,
+      tax_rate,
       products: [],
     });
     await newCat.save();
@@ -57,17 +225,30 @@ exports.updateCategory = async (req, res) => {
     const category = await Categories.findById(req.params.categoryId);
     if (!category) return res.status(404).json({ error: 'Category not found' });
 
-    const { categoryName, name, hsn_sac, description } = req.body;
-    if (categoryName !== undefined) {
-      category.categoryName = categoryName.trim();
-      category.name = categoryName.trim();
-    }
-    if (name !== undefined) {
-      category.name = name.trim();
-      if (!category.categoryName) category.categoryName = name.trim();
+    const { categoryName, name, hsn_sac, description, cascadeToProducts } = req.body;
+    const rawTax = req.body.tax_rate ?? req.body.gst_rate ?? req.body.gstRate;
+
+    const nextNameRaw = categoryName !== undefined ? categoryName : name;
+    if (nextNameRaw !== undefined) {
+      const cleanName = String(nextNameRaw).trim().replace(/\s+/g, ' ');
+      if (!cleanName) return res.status(400).json({ error: 'Category name cannot be empty' });
+      const existing = await findCategoryByNormalizedName(Categories, cleanName);
+      if (existing && String(existing._id) !== String(category._id)) {
+        return res.status(409).json({ error: `Category "${existing.categoryName}" already exists.` });
+      }
+      category.categoryName = cleanName;
+      category.name = cleanName;
     }
     if (hsn_sac !== undefined) category.hsn_sac = hsn_sac.trim();
+    if (rawTax !== undefined && rawTax !== '') category.tax_rate = parseGstRateVal(rawTax, 18);
     if (description !== undefined) category.description = description.trim();
+
+    if (cascadeToProducts && Array.isArray(category.products)) {
+      category.products.forEach((p) => {
+        if (category.hsn_sac) p.hsn_sac = category.hsn_sac;
+        if (category.tax_rate != null) p.tax_rate = category.tax_rate;
+      });
+    }
 
     await category.save();
     res.json(category);
@@ -96,9 +277,10 @@ exports.deleteCategory = async (req, res) => {
 exports.addProduct = async (req, res) => {
   try {
     const { Categories } = getModels(req);
-    const { categoryId, productName, name, description, hsn_sac, UoM, unit, margin, price, tax_rate } = req.body;
+    const { categoryId, productName, name, brand, itemCode, description, hsn_sac, UoM, unit, margin, price, buyPrice, salePrice, tax_rate } = req.body;
 
-    const pName = (productName || name || '').trim();
+    const pName = (productName || name || '').trim().replace(/\s+/g, ' ');
+    const bName = String(brand || '').trim().replace(/\s+/g, ' ');
     if (!categoryId || !pName) {
       return res.status(400).json({ error: 'Category and Product Name are required' });
     }
@@ -106,14 +288,34 @@ exports.addProduct = async (req, res) => {
     const category = await Categories.findById(categoryId);
     if (!category) return res.status(404).json({ error: 'Category not found' });
 
+    const pKey = normCatalogKey(pName);
+    const bKey = normCatalogKey(bName);
+    const prodDup = (category.products || []).find(
+      (p) => normCatalogKey(p.productName) === pKey && normCatalogKey(p.brand) === bKey
+    );
+    if (prodDup) {
+      const lbl = bName ? `${prodDup.productName} (${bName})` : prodDup.productName;
+      return res.status(409).json({
+        error: `Product "${lbl}" already exists in category "${category.categoryName}".`,
+      });
+    }
+
+    const stdPrice = parseFloat(price ?? salePrice) || 0;
+    const buyVal = buyPrice !== undefined && buyPrice !== '' ? parseFloat(buyPrice) || 0 : 0;
+    const saleVal = salePrice !== undefined && salePrice !== '' ? parseFloat(salePrice) || 0 : stdPrice;
+
     const newProd = {
       productName: pName,
+      brand: bName,
+      itemCode: String(itemCode || '').trim(),
       description: (description || pName).trim(),
       hsn_sac: (hsn_sac || category.hsn_sac || '').trim(),
       UoM: (UoM || unit || 'PCS').trim(),
       margin: margin ?? 15,
-      price: parseFloat(price) || 0,
-      tax_rate: parseFloat(tax_rate) || 18,
+      price: stdPrice,
+      buyPrice: buyVal,
+      salePrice: saleVal,
+      tax_rate: parseGstRateVal(tax_rate, category.tax_rate ?? inferGstForHsn(hsn_sac || category.hsn_sac, 18)),
       active: true,
     };
 
@@ -138,16 +340,37 @@ exports.updateProduct = async (req, res) => {
     const product = category.products.id(productId);
     if (!product) return res.status(404).json({ error: 'Product not found' });
 
-    const { productName, name, description, hsn_sac, UoM, unit, margin, price, tax_rate, active } = req.body;
-    if (productName !== undefined) product.productName = productName.trim();
-    if (name !== undefined && !productName) product.productName = name.trim();
+    const { productName, name, brand, itemCode, description, hsn_sac, UoM, unit, margin, price, buyPrice, salePrice, tax_rate, active } = req.body;
+    const nextProdName = productName !== undefined ? productName : name;
+    const targetName = nextProdName !== undefined ? String(nextProdName).trim().replace(/\s+/g, ' ') : product.productName;
+    const targetBrand = brand !== undefined ? String(brand).trim().replace(/\s+/g, ' ') : (product.brand || '');
+
+    if (!targetName) return res.status(400).json({ error: 'Product name cannot be empty' });
+    const pKey = normCatalogKey(targetName);
+    const bKey = normCatalogKey(targetBrand);
+    const dupProd = (category.products || []).find(
+      (p) => String(p._id) !== String(productId) && normCatalogKey(p.productName) === pKey && normCatalogKey(p.brand) === bKey
+    );
+    if (dupProd) {
+      const lbl = targetBrand ? `${dupProd.productName} (${targetBrand})` : dupProd.productName;
+      return res.status(409).json({ error: `Product "${lbl}" already exists in this category.` });
+    }
+
+    product.productName = targetName;
+    if (brand !== undefined) product.brand = targetBrand;
+    if (itemCode !== undefined) product.itemCode = String(itemCode).trim();
     if (description !== undefined) product.description = description.trim();
     if (hsn_sac !== undefined) product.hsn_sac = hsn_sac.trim();
     if (UoM !== undefined) product.UoM = UoM.trim();
     if (unit !== undefined && !UoM) product.UoM = unit.trim();
-    if (margin !== undefined) product.margin = margin;
+    if (margin !== undefined) product.margin = Number(margin);
     if (price !== undefined) product.price = parseFloat(price) || 0;
-    if (tax_rate !== undefined) product.tax_rate = parseFloat(tax_rate) || 18;
+    if (buyPrice !== undefined) product.buyPrice = parseFloat(buyPrice) || 0;
+    if (salePrice !== undefined) {
+      product.salePrice = parseFloat(salePrice) || 0;
+      if (price === undefined && product.salePrice > 0) product.price = product.salePrice;
+    }
+    if (tax_rate !== undefined && tax_rate !== '') product.tax_rate = parseGstRateVal(tax_rate, 18);
     if (active !== undefined) product.active = active;
 
     await category.save();
@@ -225,6 +448,11 @@ exports.addVendorRates = async (req, res) => {
         productName,
         description,
         categoryName,
+        brand,
+        panelType,
+        variant,
+        coilThickness,
+        coreThickness,
       } = item;
 
       let productId = item.productId;
@@ -237,46 +465,69 @@ exports.addVendorRates = async (req, res) => {
         ? Number(salePrice)
         : 0;
 
-      // Ensure valid productId
+      // Ensure valid productId — reuse existing category product _id if matched by name
+      let catDoc = null;
+      try {
+        catDoc = await Categories.findById(categoryId);
+      } catch (_) {}
+      if ((!productId || !mongoose.Types.ObjectId.isValid(productId)) && catDoc) {
+        const bKey = normCatalogKey(brand || '');
+        const matchedProd = catDoc.products.find((p) => {
+          const sameName = normCatalogKey(p.productName) === normCatalogKey(productName);
+          return bKey ? (sameName && normCatalogKey(p.brand) === bKey) : sameName;
+        });
+        if (matchedProd) productId = matchedProd._id;
+      }
       if (!productId || !mongoose.Types.ObjectId.isValid(productId)) {
         productId = new mongoose.Types.ObjectId();
       }
 
+      const rateUpdate = {
+        vendorId,
+        categoryId,
+        productId,
+        price: numBuy,
+        buyPrice: numBuy,
+        salePrice: numSale,
+        UoM: UoM || 'PCS',
+        productName: productName || '',
+        description: description || '',
+        categoryName: categoryName || '',
+      };
+      if (brand !== undefined) rateUpdate.brand = String(brand).trim();
+      if (panelType !== undefined) rateUpdate.panelType = String(panelType).trim();
+      if (variant !== undefined) rateUpdate.variant = String(variant).trim();
+      if (coilThickness !== undefined) rateUpdate.coilThickness = String(coilThickness).trim();
+      if (coreThickness !== undefined && coreThickness !== null && coreThickness !== '') {
+        rateUpdate.coreThickness = Number(coreThickness);
+      }
+
       await VendorRates.findOneAndUpdate(
         { vendorId, categoryId, productId },
-        {
-          $set: {
-            vendorId,
-            categoryId,
-            productId,
-            price: numBuy,
-            buyPrice: numBuy,
-            salePrice: numSale,
-            UoM: UoM || 'PCS',
-            productName: productName || '',
-            description: description || '',
-            categoryName: categoryName || '',
-          },
-        },
+        { $set: rateUpdate },
         { upsert: true, new: true }
       );
 
       // Also ensure product exists in Categories collection
       try {
-        const cat = await Categories.findById(categoryId);
+        const cat = catDoc || await Categories.findById(categoryId);
         if (cat) {
-          const prodInCat = cat.products.find(
-            (p) => String(p._id) === String(productId) || (p.productName && p.productName.toLowerCase() === productName.toLowerCase())
+          const bKey = normCatalogKey(brand || '');
+          const prodInCat = cat.products.find((p) =>
+            String(p._id) === String(productId) ||
+            (normCatalogKey(p.productName) === normCatalogKey(productName) && (!bKey || normCatalogKey(p.brand) === bKey))
           );
           if (prodInCat) {
             prodInCat.buyPrice = numBuy;
             prodInCat.salePrice = numSale;
+            if (brand !== undefined && !prodInCat.brand) prodInCat.brand = String(brand).trim();
             if (numSale > 0) prodInCat.price = numSale;
             await cat.save();
           } else {
             cat.products.push({
               _id: productId,
               productName: productName.trim(),
+              brand: String(brand || '').trim(),
               description: (description || productName).trim(),
               hsn_sac: cat.hsn_sac || '',
               UoM: UoM || 'PCS',
@@ -336,6 +587,11 @@ exports.getVendorRatesById = async (req, res) => {
         buyPrice: bPrice,
         salePrice: sPrice,
         UoM: r.UoM || catProd?.UoM || 'PCS',
+        brand: r.brand || '',
+        panelType: r.panelType || '',
+        variant: r.variant || '',
+        coilThickness: r.coilThickness || '',
+        coreThickness: r.coreThickness || null,
       });
     });
 
@@ -344,9 +600,39 @@ exports.getVendorRatesById = async (req, res) => {
       vendorName: vendor.name || vendor.vendorName || '',
       contactPerson: vendor.contact_person || vendor.contactPerson || '',
       mobileNo: vendor.mobile || vendor.mobileNo || '',
+      email: vendor.email || '',
+      vendorGST: vendor.gst || '',
+      vendorPAN: vendor.pan || '',
       vendorAddress: vendor.billingAddress?.line1 || vendor.vendorAddress || '',
+      billingAddress: vendor.billingAddress || {},
+      productsSold: Array.isArray(vendor.productsSold) ? vendor.productsSold : [],
+      coilBrands: Array.isArray(vendor.coilBrands) ? vendor.coilBrands : [],
       productCost: Object.values(grouped),
     });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
+exports.deleteVendorRates = async (req, res) => {
+  try {
+    const { VendorRates } = getModels(req);
+    const { vendorId } = req.params;
+    const categoryId = req.query.categoryId || req.body?.categoryId;
+    const productId = req.query.productId || req.body?.productId;
+    const brand = req.query.brand || req.body?.brand;
+    const panelType = req.query.panelType || req.body?.panelType;
+    const variant = req.query.variant || req.body?.variant;
+
+    const filter = { vendorId };
+    if (categoryId) filter.categoryId = categoryId;
+    if (productId) filter.productId = productId;
+    if (brand) filter.brand = brand;
+    if (panelType) filter.panelType = panelType;
+    if (variant) filter.variant = variant;
+
+    const result = await VendorRates.deleteMany(filter);
+    res.json({ success: true, deletedCount: result.deletedCount || 0 });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -464,23 +750,24 @@ exports.uploadBulk = async (req, res) => {
       });
     }
 
-    // 2. Process Categories
+    // 2. Process Categories (duplicate-safe normalized lookup)
     const catSheet = workbook.getWorksheet('Categories');
     if (catSheet) {
       for (let i = 2; i <= catSheet.rowCount; i++) {
         const row = catSheet.getRow(i);
-        const categoryName = row.getCell(1).value?.toString().trim();
-        const hsn_sac = row.getCell(2).value?.toString().trim();
+        const categoryName = (row.getCell(1).value?.toString() || '').trim().replace(/\s+/g, ' ');
+        const hsn_sac = row.getCell(2).value?.toString().trim() || '';
+        const gstCell = row.getCell(3).value;
+        const tax_rate = parseGstRateVal(gstCell, inferGstForHsn(hsn_sac, 18));
 
         if (categoryName) {
-          const existing = await Categories.findOne({
-            categoryName: { $regex: new RegExp(`^${categoryName}$`, 'i') },
-          });
+          const existing = await findCategoryByNormalizedName(Categories, categoryName);
           if (!existing) {
             await Categories.create({
               categoryName,
               name: categoryName,
-              hsn_sac: hsn_sac || '',
+              hsn_sac,
+              tax_rate,
               products: [],
             });
           }
@@ -488,35 +775,42 @@ exports.uploadBulk = async (req, res) => {
       }
     }
 
-    // 3. Process Products
+    // 3. Process Products (duplicate-safe normalized lookup: productName + brand)
     const prodSheet = workbook.getWorksheet('Products');
     if (prodSheet) {
       for (let i = 2; i <= prodSheet.rowCount; i++) {
         const row = prodSheet.getRow(i);
-        const categoryName = row.getCell(1).value?.toString().trim();
-        const productName = row.getCell(2).value?.toString().trim();
+        const categoryName = (row.getCell(1).value?.toString() || '').trim().replace(/\s+/g, ' ');
+        const productName = (row.getCell(2).value?.toString() || '').trim().replace(/\s+/g, ' ');
         const description = row.getCell(3).value?.toString().trim();
         const UoM = row.getCell(4).value?.toString().trim() || 'PCS';
         const margin = parseFloat(row.getCell(5).value) || 15;
         const hsn_sac = row.getCell(6).value?.toString().trim() || '';
         const price = parseFloat(row.getCell(7).value) || 0;
+        const gstCell = row.getCell(8).value;
+        const brand = (row.getCell(9).value?.toString() || '').trim().replace(/\s+/g, ' ');
+        const itemCode = (row.getCell(10).value?.toString() || '').trim();
 
         if (categoryName && productName) {
-          const cat = await Categories.findOne({
-            categoryName: { $regex: new RegExp(`^${categoryName}$`, 'i') },
-          });
+          const cat = await findCategoryByNormalizedName(Categories, categoryName);
           if (cat) {
-            const prodExists = cat.products.some(
-              (p) => p.productName.toLowerCase() === productName.toLowerCase()
+            const pKey = normCatalogKey(productName);
+            const bKey = normCatalogKey(brand);
+            const prodExists = (cat.products || []).some(
+              (p) => normCatalogKey(p.productName) === pKey && normCatalogKey(p.brand) === bKey
             );
             if (!prodExists) {
+              const resolvedHsn = hsn_sac || cat.hsn_sac || '';
               cat.products.push({
                 productName,
+                brand,
+                itemCode,
                 description: description || productName,
                 UoM,
                 margin,
-                hsn_sac: hsn_sac || cat.hsn_sac || '',
+                hsn_sac: resolvedHsn,
                 price,
+                tax_rate: parseGstRateVal(gstCell, cat.tax_rate ?? inferGstForHsn(resolvedHsn, 18)),
                 active: true,
               });
               await cat.save();
