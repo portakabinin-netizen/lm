@@ -136,8 +136,10 @@ const messagingService = {
 
 
             if (channel === "whatsapp") {
-                // 1. Try to find purpose-specific template in whatsapp_meta
-                let templateId = config?.whatsapp_meta?.templates?.find(t => t.purpose === purpose)?.template_id;
+                // 1. Try to find purpose-specific template in whatsapp_meta, then fall back to register template
+                const metaTemplates = config?.whatsapp_meta?.templates || [];
+                let templateId = metaTemplates.find(t => t.purpose === purpose)?.template_id
+                    || metaTemplates.find(t => t.purpose === "register")?.template_id;
 
                 // 2. Fallback to legacy template or default to "hipk_singup"
                 if (!templateId) {

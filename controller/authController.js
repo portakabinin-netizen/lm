@@ -24,7 +24,7 @@ exports.healthCheck = async (req, res) => {
 
 exports.sendOtp = async (req, res) => {
     try {
-        const { mobile, purpose = "register", dbName } = req.body;
+        const { mobile, purpose = "register", dbName, referenceMobile } = req.body;
         if (!mobile) return res.status(400).json({ error: "mobile required" });
         const otp = generateOtp(6);
         const mobileData = formatMobile(mobile);
@@ -46,12 +46,73 @@ exports.sendOtp = async (req, res) => {
             }
         }
 
-        // 🚀 RESOLVE TENANT: Identify which corporate this user belongs to
-        let targetDbName = dbName;
+        // 🚀 RESOLVE TENANT: Identify which corporate this user / party belongs to
+        let targetDbName = dbName || req.headers["x-tenant-id"] || "";
+        if (!targetDbName && referenceMobile) {
+            const cleanRef = String(referenceMobile).replace(/\D/g, "").slice(-10);
+            if (/^[6-9]\d{9}$/.test(cleanRef)) {
+                const refUser = await userMaster.findOne({ userMobile: cleanRef, userActive: true }).lean();
+                const firstActiveCorp = refUser?.accessCorporate?.find(c => c.isActive !== false && c.dbName);
+                if (firstActiveCorp) targetDbName = firstActiveCorp.dbName;
+            }
+        }
         if (!targetDbName) {
             const user = await userMaster.findOne({ userMobile: cleanMobile }).lean();
             if (user && user.accessCorporate && user.accessCorporate.length > 0) {
                 targetDbName = user.accessCorporate[0].dbName;
+            }
+        }
+        if (!targetDbName && (purpose === "portal_login" || purpose === "vendor_client_login")) {
+            targetDbName = DEFAULT_VENDOR_TENANT_DB;
+        }
+
+        // For Vendor/Client WhatsApp OTP login, verify active account exists before dispatching OTP
+        if ((purpose === "portal_login" || purpose === "vendor_client_login") && targetDbName) {
+            try {
+                const dbConnector = require("../utils/dbConnector");
+                const { getTenantModels } = require("../models/TenantModels");
+                let checkDbNames = [targetDbName];
+                if (referenceMobile) {
+                    const cleanRef = String(referenceMobile).replace(/\D/g, "").slice(-10);
+                    const refUser = await userMaster.findOne({ userMobile: cleanRef, userActive: true }).lean();
+                    if (!refUser || !refUser.accessCorporate?.length) {
+                        return res.status(404).json({ error: "Reference staff mobile must belong to an active registered staff member." });
+                    }
+                    checkDbNames = refUser.accessCorporate.filter(c => c.isActive !== false && c.dbName).map(c => c.dbName);
+                }
+                const mobileRegex = new RegExp(cleanMobile.split("").join("\\D*") + "\\D*$");
+                const formats = [cleanMobile, `0${cleanMobile}`, `91${cleanMobile}`, `+91${cleanMobile}`];
+                let foundActive = false;
+                let foundInactive = false;
+                for (const cDb of checkDbNames) {
+                    const conn = await dbConnector.getTenantConnection(cDb);
+                    const models = getTenantModels(conn);
+                    const party = await models.Parties.findOne({ mobile: mobileRegex }).lean();
+                    if (party) {
+                        if (party.active === false) foundInactive = true;
+                        else { foundActive = true; targetDbName = cDb; break; }
+                    }
+                    const emp = await models.Employees.findOne({ mobile: mobileRegex }).lean();
+                    if (emp) {
+                        if (emp.active !== true) foundInactive = true;
+                        else { foundActive = true; targetDbName = cDb; break; }
+                    }
+                    const lead = await models.Leads.findOne({ sender_mobile: { $in: formats } }).lean();
+                    if (lead) {
+                        const badStatus = ["lost", "rejected", "cancelled", "inactive", "closed"].includes(String(lead.status || "").toLowerCase());
+                        if (badStatus) foundInactive = true;
+                        else { foundActive = true; targetDbName = cDb; break; }
+                    }
+                }
+                if (!foundActive) {
+                    return res.status(foundInactive ? 403 : 404).json({
+                        error: foundInactive
+                            ? "Your account is inactive. Only active Vendor/Client/Employee accounts can log in."
+                            : "Mobile number not found in active Vendor, Client, or Employee records."
+                    });
+                }
+            } catch (lookupErr) {
+                console.warn("⚠️ Portal OTP active-check warning:", lookupErr.message);
             }
         }
 
@@ -70,7 +131,7 @@ exports.sendOtp = async (req, res) => {
             }
         }
 
-        // 2. 🚀 GLOBAL FALLBACK: If no tenant config or inactive, use .env (Registration/Reset ONLY)
+        // 2. 🚀 GLOBAL FALLBACK: If no tenant config or inactive, use .env (Registration/Reset/Portal Login)
         if (!config || !config.whatsapp_meta?.isActive) {
             config = {
                 whatsapp_meta: {
@@ -79,6 +140,7 @@ exports.sendOtp = async (req, res) => {
                     url: process.env.WHATSAPP_URL || "https://graph.facebook.com/v25.0",
                     templates: [
                         { purpose: "register", template_id: process.env.WHATSAPP_REGISTER_TEMPLATE || process.env.MSG91_WHATSAPP_TEMPLATE_ID || "hipk_singup" },
+                        { purpose: "portal_login", template_id: process.env.WHATSAPP_REGISTER_TEMPLATE || process.env.MSG91_WHATSAPP_TEMPLATE_ID || "hipk_singup" },
                         { purpose: "reset", template_id: process.env.WHATSAPP_RESET_TEMPLATE || process.env.MSG91_WHATSAPP_TEMPLATE_ID || "hipk_singup" }
                     ],
                     isActive: !!process.env.WHATSAPP_TOKEN
@@ -114,12 +176,13 @@ exports.sendOtp = async (req, res) => {
 exports.verifyOtp = (req, res) => {
     try {
         const { mobile, otp } = req.body;
-        const formatted = formatMobile(mobile).with91;
+        const mObj = formatMobile(mobile);
+        if (!mObj) return res.status(400).json({ error: "Invalid mobile number" });
+        const formatted = mObj.with91;
         const record = otpStore[formatted];
 
-        if (!record || record.otp !== otp) {
-
-            return res.status(400).json({ error: "Invalid OTP" });
+        if (!record || record.expiresAt < Date.now() || String(record.otp) !== String(otp || "").trim()) {
+            return res.status(400).json({ error: !record ? "Invalid OTP" : (record.expiresAt < Date.now() ? "OTP expired" : "Invalid OTP") });
         }
 
         delete otpStore[formatted];
@@ -470,17 +533,120 @@ async function tryVendorPasswordLogin(req, cleanMobile, password) {
     try {
         const { dbName, models, corporateName } = await resolveVendorTenantContext(req);
         const mobileRegex = new RegExp(cleanMobile.slice(-10).split("").join("\\D*") + "\\D*$");
+        const formats = [cleanMobile, `0${cleanMobile}`, `91${cleanMobile}`, `+91${cleanMobile}`];
+
+        // 1. Vendor (Parties Supplier)
         const vendor = await models.Parties.findOne({
             mobile: mobileRegex,
             type: "Supplier",
             active: { $ne: false }
         }).select("+passwordHash");
-        if (!vendor || !vendor.passwordHash) return null;
-        const ok = await bcrypt.compare(password, vendor.passwordHash);
-        if (!ok) return null;
-        return buildVendorAuthPayload(vendor, dbName, corporateName, cleanMobile);
+        if (vendor && vendor.passwordHash) {
+            const ok = await bcrypt.compare(password, vendor.passwordHash);
+            if (ok) return buildVendorAuthPayload(vendor, dbName, corporateName, cleanMobile);
+        }
+
+        // 2. Client (Parties Client)
+        const client = await models.Parties.findOne({
+            mobile: mobileRegex,
+            type: "Client",
+            active: { $ne: false }
+        }).select("+passwordHash");
+        if (client && client.passwordHash) {
+            const ok = await bcrypt.compare(password, client.passwordHash);
+            if (ok) {
+                const token = jwt.sign({
+                    userId: String(client._id),
+                    userRole: "Client",
+                    corporateId: dbName,
+                    dbName,
+                    corporateName,
+                    userEmail: client.email || "",
+                    userDisplayName: client.name,
+                    ownMobile: cleanMobile,
+                    isGuest: true,
+                    accessAllow: true
+                }, process.env.JWT_SECRET, { expiresIn: "90d" });
+                return {
+                    success: true,
+                    token,
+                    userSession: {
+                        token, userId: String(client._id), userRole: "Client", corporateId: dbName, dbName, corporateName,
+                        userDisplayName: client.name, name: client.name, mobile: client.mobile || cleanMobile,
+                        email: client.email || "", ledgerId: client.ledgerId ? String(client.ledgerId) : null,
+                        hasPassword: true, mustSetPassword: false, isGuest: true, accessAllow: true
+                    }
+                };
+            }
+        }
+
+        // 3. Employee (Employees active: true)
+        const emp = await models.Employees.findOne({
+            mobile: mobileRegex,
+            active: true
+        }).select("+passwordHash");
+        if (emp && emp.passwordHash) {
+            const ok = await bcrypt.compare(password, emp.passwordHash);
+            if (ok) {
+                const token = jwt.sign({
+                    userId: String(emp._id),
+                    userRole: "Staff",
+                    corporateId: dbName,
+                    dbName,
+                    locationId: emp.locationId || null,
+                    corporateName,
+                    userDisplayName: emp.name,
+                    ownMobile: cleanMobile,
+                    isGuest: true,
+                    accessAllow: true
+                }, process.env.JWT_SECRET, { expiresIn: "90d" });
+                return {
+                    success: true,
+                    token,
+                    userSession: {
+                        token, userId: String(emp._id), userRole: "Staff", corporateId: dbName, dbName, corporateName,
+                        locationId: emp.locationId || null, userDisplayName: emp.name, name: emp.name,
+                        userProfileImage: emp.photo_url || "", mobile: emp.mobile || cleanMobile,
+                        ledgerId: emp.ledgerId ? String(emp.ledgerId) : null,
+                        hasPassword: true, mustSetPassword: false, isGuest: true, accessAllow: true
+                    }
+                };
+            }
+        }
+
+        // 4. Client Lead (Leads active)
+        const lead = await models.Leads.findOne({ sender_mobile: { $in: formats } }).select("+passwordHash");
+        const isInactiveLead = lead && ["lost", "rejected", "cancelled", "inactive", "closed"].includes(String(lead.status || "").toLowerCase());
+        if (lead && !isInactiveLead && lead.passwordHash) {
+            const ok = await bcrypt.compare(password, lead.passwordHash);
+            if (ok) {
+                const token = jwt.sign({
+                    userId: String(lead._id),
+                    userRole: "Client",
+                    corporateId: dbName,
+                    dbName,
+                    corporateName,
+                    userDisplayName: lead.sender_name,
+                    ownMobile: cleanMobile,
+                    isGuest: true,
+                    accessAllow: true
+                }, process.env.JWT_SECRET, { expiresIn: "90d" });
+                return {
+                    success: true,
+                    token,
+                    userSession: {
+                        token, userId: String(lead._id), userRole: "Client", corporateId: dbName, dbName, corporateName,
+                        userDisplayName: lead.sender_name, name: lead.sender_name, mobile: cleanMobile,
+                        email: lead.sender_email || "", ledgerId: lead.ledgerId ? String(lead.ledgerId) : null,
+                        hasPassword: true, mustSetPassword: false, isGuest: true, accessAllow: true
+                    }
+                };
+            }
+        }
+
+        return null;
     } catch (err) {
-        console.warn("Vendor password login lookup notice:", err.message);
+        console.warn("Portal password login lookup notice:", err.message);
         return null;
     }
 }
@@ -616,23 +782,26 @@ exports.vendorRegister = async (req, res) => {
 
 exports.unregisteredLogin = async (req, res) => {
     try {
-        const { mobile, password } = req.body; // username=own mobile, password=ref mobile
+        const { mobile, password, otp, requireOtp, strictActiveOnly, websitePortal } = req.body; // username=own mobile, password=ref mobile
         if (!mobile || !password) return res.status(400).json({ success: false, message: "Mobile and reference number required" });
 
         const cleanMobile = String(mobile || "").replace(/\D/g, "").slice(-10);
         const cleanRef = String(password || "").replace(/\D/g, "").slice(-10);
 
-        // 1. Identify Database using reference number (Must be a non-admin user for unambiguous mapping)
+        if (!/^[6-9]\d{9}$/.test(cleanMobile)) {
+            return res.status(400).json({ success: false, message: "Enter a valid 10-digit mobile number." });
+        }
+
+        // 1. Identify Database using reference number (Must be an active registered user of the corporate)
         const refUser = await userMaster.findOne({ 
             userMobile: cleanRef, 
             userActive: true 
         });
 
         if (!refUser || !refUser.accessCorporate?.[0]?.dbName) {
-
             return res.status(404).json({
                 success: false,
-                message: "Reference number must be a registered staff member of the corporate."
+                message: "Reference number must be an active registered staff member of the corporate."
             });
         }
 
@@ -641,12 +810,14 @@ exports.unregisteredLogin = async (req, res) => {
 
         const clean10 = cleanMobile.slice(-10);
         const formats = [clean10, `0${clean10}`, `91${clean10}`, `+91${clean10}`];
-        const query = { mobile: { $in: formats }, active: true };
 
         let role = "Client";
-        let userData = { name: "Guest User", _id: cleanMobile, photo_url: "" };
+        let userData = { name: "Guest User", _id: cleanMobile, photo_url: "", ledgerId: null };
         let finalDbName = null;
         let matchedCorp = null;
+        let foundActiveMatch = false;
+        let foundInactiveReason = "";
+        let hasPassword = false;
 
         // 🚀 Loop through all corporates linked to the reference user
         for (const corp of refUser.accessCorporate) {
@@ -658,67 +829,122 @@ exports.unregisteredLogin = async (req, res) => {
             const tenantConnection = await dbConnector.getTenantConnection(dbName);
             const models = getTenantModels(tenantConnection);
 
-            // 1. Search Staff (Try finding even if inactive first for debugging)
-            const staff = await models.Employees.findOne({ mobile: mobileRegex }).lean();
+            // 1. Search Active Staff / Employee
+            const staff = await models.Employees.findOne({ mobile: mobileRegex }).select("+passwordHash").lean();
             if (staff) {
                 if (staff.active === true) {
                     role = "Staff";
-                    userData = { name: staff.name, _id: staff._id, photo_url: staff.photo_url };
+                    userData = { name: staff.name, _id: staff._id, photo_url: staff.photo_url, ledgerId: staff.ledgerId || null, locationId: staff.locationId || null };
+                    hasPassword = Boolean(staff.passwordHash);
                     finalDbName = dbName;
                     matchedCorp = corp;
+                    foundActiveMatch = true;
                     break;
+                } else {
+                    foundInactiveReason = "Employee account is inactive. Contact Admin.";
                 }
             }
 
-            // 2. Search Vendor
-            const vendor = await models.Parties.findOne({ mobile: mobileRegex, type: "Supplier" }).lean();
+            // 2. Search Active Vendor (Parties type: Supplier)
+            const vendor = await models.Parties.findOne({ mobile: mobileRegex, type: "Supplier" }).select("+passwordHash").lean();
             if (vendor) {
-                role = "Vendor";
-                userData = { name: vendor.name, _id: vendor._id, photo_url: "" };
-                finalDbName = dbName;
-                matchedCorp = corp;
-                break;
+                if (vendor.active !== false) {
+                    role = "Vendor";
+                    userData = { name: vendor.name, _id: vendor._id, photo_url: "", ledgerId: vendor.ledgerId || null, email: vendor.email || "" };
+                    hasPassword = Boolean(vendor.passwordHash);
+                    finalDbName = dbName;
+                    matchedCorp = corp;
+                    foundActiveMatch = true;
+                    break;
+                } else {
+                    foundInactiveReason = "Vendor account is inactive. Contact Admin.";
+                }
             }
 
-            // 3. Search Client (Parties)
-            const client = await models.Parties.findOne({ mobile: mobileRegex, type: "Client" }).lean();
+            // 3. Search Active Client (Parties type: Client)
+            const client = await models.Parties.findOne({ mobile: mobileRegex, type: "Client" }).select("+passwordHash").lean();
             if (client) {
-                role = "Client";
-                userData = { name: client.name, _id: client._id, photo_url: "" };
-                finalDbName = dbName;
-                matchedCorp = corp;
-                break;
+                if (client.active !== false) {
+                    role = "Client";
+                    userData = { name: client.name, _id: client._id, photo_url: "", ledgerId: client.ledgerId || null, email: client.email || "" };
+                    hasPassword = Boolean(client.passwordHash);
+                    finalDbName = dbName;
+                    matchedCorp = corp;
+                    foundActiveMatch = true;
+                    break;
+                } else {
+                    foundInactiveReason = "Client account is inactive. Contact Admin.";
+                }
             }
 
-            // 4. Search Client (Leads)
-            const lead = await models.Leads.findOne({ sender_mobile: { $in: formats } }).lean();
+            // 4. Search Active Client (Leads)
+            const lead = await models.Leads.findOne({ sender_mobile: { $in: formats } }).select("+passwordHash").lean();
             if (lead) {
-                role = "Client";
-                userData = { name: lead.sender_name, _id: lead._id, photo_url: "" };
-                finalDbName = dbName;
-                matchedCorp = corp;
-                break;
+                const isInactiveLead = ["lost", "rejected", "cancelled", "inactive", "closed"].includes(String(lead.status || "").toLowerCase());
+                if (!isInactiveLead) {
+                    role = "Client";
+                    userData = { name: lead.sender_name, _id: lead._id, photo_url: "", ledgerId: lead.ledgerId || null, email: lead.email || "" };
+                    hasPassword = Boolean(lead.passwordHash);
+                    finalDbName = dbName;
+                    matchedCorp = corp;
+                    foundActiveMatch = true;
+                    break;
+                } else {
+                    foundInactiveReason = "Client inquiry/account is inactive or closed.";
+                }
             }
         }
 
+        // Enforce active-only login when account is marked inactive OR when strictActiveOnly (website portal) is requested
+        if (!foundActiveMatch && (foundInactiveReason || strictActiveOnly || websitePortal)) {
+            return res.status(403).json({
+                success: false,
+                message: foundInactiveReason || "Active Employee, Vendor, or Client record not found. Only active logins are allowed."
+            });
+        }
+
         if (!finalDbName || !matchedCorp) {
-            // Default to first corp if not found anywhere (Legacy behavior)
+            // Legacy APK fallback for unregistered guests (when strictActiveOnly is not requested)
             finalDbName = refUser.accessCorporate[0].dbName;
             matchedCorp = refUser.accessCorporate[0];
         }
 
-        // Generate a Authorized Token with the resolved role
+        // WhatsApp OTP enforcement for Vendor & Client website logins (or whenever requireOtp is requested)
+        const needsOtpCheck = Boolean(requireOtp) || (Boolean(websitePortal) && (role === "Vendor" || role === "Client"));
+        if (needsOtpCheck) {
+            if (!otp) {
+                return res.status(403).json({
+                    success: false,
+                    otpRequired: true,
+                    role,
+                    message: `WhatsApp OTP verification is required for ${role} login.`
+                });
+            }
+            const formattedOtpKey = `91${clean10}`;
+            const record = otpStore[formattedOtpKey];
+            if (!record || record.expiresAt < Date.now() || String(record.otp) !== String(otp).trim()) {
+                return res.status(400).json({
+                    success: false,
+                    message: !record ? "Please request a WhatsApp OTP first." : (record.expiresAt < Date.now() ? "WhatsApp OTP expired. Please resend." : "Invalid WhatsApp OTP.")
+                });
+            }
+            delete otpStore[formattedOtpKey];
+        }
+
+        // Generate an Authorized Token with the resolved role
         const token = jwt.sign({
             userId: String(userData._id),
             userRole: role,
             dbName: finalDbName,
+            corporateId: finalDbName,
+            locationId: userData.locationId || null,
             userDisplayName: userData.name,
             accessAllow: true,
             isGuest: true,
+            isVendorPortal: role === "Vendor",
             ownMobile: cleanMobile,
             referenceMobile: cleanRef
         }, process.env.JWT_SECRET, { expiresIn: "90d" });
-
 
         return res.json({
             success: true,
@@ -728,19 +954,94 @@ exports.unregisteredLogin = async (req, res) => {
                 userId: String(userData._id),
                 userRole: role,
                 dbName: finalDbName,
+                corporateId: finalDbName,
+                locationId: userData.locationId || null,
                 corporateName: matchedCorp.corporateName || "",
                 corporateTagName: matchedCorp.corporateTagName || "",
                 userDisplayName: userData.name,
+                name: userData.name,
                 CorpProfileImage: matchedCorp.CorpProfileImage || "",
                 userProfileImage: userData.photo_url || "",
+                mobile: cleanMobile,
+                ownMobile: cleanMobile,
+                ledgerId: userData.ledgerId ? String(userData.ledgerId) : null,
+                email: userData.email || "",
                 referenceMobile: cleanRef, // 🚀 Added for "Call Supervisor" feature
                 isGuest: true,
+                isVendorPortal: role === "Vendor",
+                otpVerified: needsOtpCheck,
+                hasPassword,
+                mustSetPassword: foundActiveMatch ? !hasPassword : false,
                 accessAllow: true
             }
         });
 
     } catch (err) {
         console.error("Unregistered Login Error:", err.message);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+};
+
+/**
+ * 🔐 setPortalPassword
+ * Forces first-time Reference Mobile logins (Vendor, Client, Employee) to create/update their password.
+ */
+exports.setPortalPassword = async (req, res) => {
+    try {
+        const newPassword = String(req.body?.newPassword || req.body?.password || "");
+        if (newPassword.length < 6) {
+            return res.status(400).json({ success: false, message: "Password must be at least 6 characters." });
+        }
+        const models = req.tenantModels;
+        if (!models) {
+            return res.status(400).json({ success: false, message: "Tenant context missing." });
+        }
+
+        const passwordHash = await bcrypt.hash(newPassword, 10);
+        const role = String(req.user?.userRole || "").toLowerCase();
+        const userId = req.user?.userId;
+        const cleanMob = String(req.user?.ownMobile || req.body?.mobile || "").replace(/\D/g, "").slice(-10);
+        const mobileRegex = cleanMob.length === 10 ? new RegExp(cleanMob.split("").join("\\D*") + "\\D*$") : null;
+        let updatedDoc = null;
+
+        if (role === "vendor" || role === "supplier") {
+            const q = mongoose.Types.ObjectId.isValid(userId)
+                ? { _id: userId, type: "Supplier", active: { $ne: false } }
+                : (mobileRegex ? { mobile: mobileRegex, type: "Supplier", active: { $ne: false } } : null);
+            if (q) updatedDoc = await models.Parties.findOneAndUpdate(q, { $set: { passwordHash } }, { new: true });
+        } else if (role === "staff" || role === "employee") {
+            const q = mongoose.Types.ObjectId.isValid(userId)
+                ? { _id: userId, active: true }
+                : (mobileRegex ? { mobile: mobileRegex, active: true } : null);
+            if (q) updatedDoc = await models.Employees.findOneAndUpdate(q, { $set: { passwordHash } }, { new: true });
+        } else if (role === "client") {
+            const qParty = mongoose.Types.ObjectId.isValid(userId)
+                ? { _id: userId, type: "Client", active: { $ne: false } }
+                : (mobileRegex ? { mobile: mobileRegex, type: "Client", active: { $ne: false } } : null);
+            if (qParty) updatedDoc = await models.Parties.findOneAndUpdate(qParty, { $set: { passwordHash } }, { new: true });
+            if (!updatedDoc) {
+                const qLead = mongoose.Types.ObjectId.isValid(userId)
+                    ? { _id: userId }
+                    : (mobileRegex ? { sender_mobile: mobileRegex } : null);
+                if (qLead) updatedDoc = await models.Leads.findOneAndUpdate(qLead, { $set: { passwordHash } }, { new: true });
+            }
+        } else if (mongoose.Types.ObjectId.isValid(userId)) {
+            await userMaster.findOneAndUpdate({ _id: userId, userActive: true }, { $set: { userPassword: passwordHash } });
+            return res.json({ success: true, message: "Password updated successfully.", hasPassword: true, mustSetPassword: false });
+        }
+
+        if (!updatedDoc) {
+            return res.status(404).json({ success: false, message: "Active account record not found to update password." });
+        }
+
+        return res.json({
+            success: true,
+            message: "Password saved successfully. You can now sign in with your password.",
+            hasPassword: true,
+            mustSetPassword: false
+        });
+    } catch (err) {
+        console.error("setPortalPassword Error:", err.message);
         return res.status(500).json({ success: false, message: err.message });
     }
 };
@@ -911,28 +1212,123 @@ exports.checkUnique = async (req, res) => {
     try {
         const { userMobile, userAadhar } = req.body;
         let exists = false;
+        let userActive = false;
         let vendorRegistered = false;
         let vendorInDirectory = false;
+        let portalAccountType = "none";
+        let isActive = false;
+        let hasPassword = false;
+        let displayName = "";
+        let userRole = "";
+        let requiresWhatsappOtp = false;
+
         if (userMobile) {
             const clean = String(userMobile).replace(/\D/g, "").slice(-10);
-            exists = await userMaster.exists({ userMobile: clean });
-            if (!exists && /^[6-9]\d{9}$/.test(clean)) {
+            const uDoc = await userMaster.findOne({ userMobile: clean }).select("userActive userRole userDisplayName").lean();
+            exists = Boolean(uDoc);
+            userActive = Boolean(uDoc && uDoc.userActive);
+            if (uDoc) {
+                displayName = uDoc.userDisplayName || "";
+                userRole = uDoc.userRole || "";
+                isActive = Boolean(uDoc.userActive);
+                hasPassword = true;
+                portalAccountType = uDoc.userActive ? "registered" : "inactive";
+            } else if (/^[6-9]\d{9}$/.test(clean)) {
                 try {
                     const { models } = await resolveVendorTenantContext(req);
                     const mobileRegex = new RegExp(clean.split("").join("\\D*") + "\\D*$");
-                    const v = await models.Parties.findOne({ mobile: mobileRegex, type: "Supplier", active: { $ne: false } })
-                        .select("+passwordHash")
-                        .lean();
-                    if (v) {
-                        vendorInDirectory = true;
-                        vendorRegistered = Boolean(v.passwordHash);
+                    const formats = [clean, `0${clean}`, `91${clean}`, `+91${clean}`];
+
+                    // 1. Check Employees
+                    const emp = await models.Employees.findOne({ mobile: mobileRegex }).select("+passwordHash").lean();
+                    if (emp) {
+                        displayName = emp.name || "";
+                        if (emp.active === true) {
+                            portalAccountType = "employee";
+                            userRole = "Staff";
+                            isActive = true;
+                            hasPassword = Boolean(emp.passwordHash);
+                        } else {
+                            portalAccountType = "inactive";
+                            isActive = false;
+                        }
+                    }
+
+                    // 2. Check Vendor (Parties Supplier)
+                    if (portalAccountType === "none") {
+                        const v = await models.Parties.findOne({ mobile: mobileRegex, type: "Supplier" })
+                            .select("+passwordHash")
+                            .lean();
+                        if (v) {
+                            displayName = v.name || "";
+                            vendorInDirectory = v.active !== false;
+                            vendorRegistered = Boolean(v.passwordHash) && v.active !== false;
+                            if (v.active !== false) {
+                                portalAccountType = "vendor";
+                                userRole = "Vendor";
+                                isActive = true;
+                                hasPassword = Boolean(v.passwordHash);
+                                requiresWhatsappOtp = true;
+                            } else {
+                                portalAccountType = "inactive";
+                                isActive = false;
+                            }
+                        }
+                    }
+
+                    // 3. Check Client (Parties Client)
+                    if (portalAccountType === "none") {
+                        const c = await models.Parties.findOne({ mobile: mobileRegex, type: "Client" }).select("+passwordHash").lean();
+                        if (c) {
+                            displayName = c.name || "";
+                            if (c.active !== false) {
+                                portalAccountType = "client";
+                                userRole = "Client";
+                                isActive = true;
+                                hasPassword = Boolean(c.passwordHash);
+                                requiresWhatsappOtp = true;
+                            } else {
+                                portalAccountType = "inactive";
+                                isActive = false;
+                            }
+                        }
+                    }
+
+                    // 4. Check Active Client Lead
+                    if (portalAccountType === "none") {
+                        const lead = await models.Leads.findOne({ sender_mobile: { $in: formats } }).select("+passwordHash").lean();
+                        if (lead) {
+                            displayName = lead.sender_name || "";
+                            const isBad = ["lost", "rejected", "cancelled", "inactive", "closed"].includes(String(lead.status || "").toLowerCase());
+                            if (!isBad) {
+                                portalAccountType = "client";
+                                userRole = "Client";
+                                isActive = true;
+                                hasPassword = Boolean(lead.passwordHash);
+                                requiresWhatsappOtp = true;
+                            } else {
+                                portalAccountType = "inactive";
+                                isActive = false;
+                            }
+                        }
                     }
                 } catch (_) {}
             }
         } else if (userAadhar) {
-            exists = await userMaster.exists({ userAadhar });
+            exists = Boolean(await userMaster.exists({ userAadhar }));
         }
-        return res.json({ exists: Boolean(exists), vendorRegistered, vendorInDirectory });
+        return res.json({
+            exists: Boolean(exists),
+            userActive,
+            vendorRegistered,
+            vendorInDirectory,
+            portalAccountType,
+            isActive,
+            hasPassword,
+            displayName,
+            userRole,
+            requiresWhatsappOtp
+        });
     } catch (err) { return res.status(500).json({ error: err.message }); }
 };
 

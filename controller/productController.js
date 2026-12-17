@@ -407,16 +407,19 @@ exports.getVendorRatesByCategory = async (req, res) => {
     const { vendorId, categoryId } = req.params;
 
     const rates = await VendorRates.find({ vendorId, categoryId }).lean();
+    const reqRole = String(req.user?.userRole || '').toLowerCase();
+    const isVendorUser = ['vendor', 'supplier', 'contractor', 'partner'].some((k) => reqRole.includes(k));
     const products = rates.map((r) => {
       const bPrice = r.buyPrice !== undefined && r.buyPrice !== null ? r.buyPrice : r.price;
       const sPrice = r.salePrice !== undefined && r.salePrice !== null ? r.salePrice : 0;
-      return {
+      const obj = {
         productId: r.productId,
         price: bPrice,
         buyPrice: bPrice,
-        salePrice: sPrice,
         UoM: r.UoM || 'PCS',
       };
+      if (!isVendorUser) obj.salePrice = sPrice;
+      return obj;
     });
 
     res.json({
@@ -436,11 +439,11 @@ exports.addVendorRates = async (req, res) => {
     if (!Array.isArray(payload)) {
       return res.status(400).json({ error: 'Payload must be an array of rate items' });
     }
+    const reqRole = String(req.user?.userRole || '').toLowerCase();
+    const isVendorUser = ['vendor', 'supplier', 'contractor', 'partner'].some((k) => reqRole.includes(k));
 
     for (const item of payload) {
       const {
-        vendorId,
-        categoryId,
         price,
         buyPrice,
         salePrice,
@@ -449,32 +452,66 @@ exports.addVendorRates = async (req, res) => {
         description,
         categoryName,
         brand,
+        size,
+        itemCode,
+        hsn_sac,
+        supplyType,
         panelType,
         variant,
         coilThickness,
         coreThickness,
       } = item;
 
+      const vendorId = isVendorUser && req.user?.userId ? String(req.user.userId) : item.vendorId;
+      let categoryId = item.categoryId;
       let productId = item.productId;
-      if (!vendorId || !categoryId || !productName) continue;
+      if (!vendorId || (!categoryId && !categoryName) || !productName) continue;
 
       const numBuy = buyPrice !== undefined && buyPrice !== null && buyPrice !== ''
         ? Number(buyPrice)
         : (price !== undefined && price !== null && price !== '' ? Number(price) : 0);
-      const numSale = salePrice !== undefined && salePrice !== null && salePrice !== ''
-        ? Number(salePrice)
-        : 0;
+      const hasSaleInput = !isVendorUser && salePrice !== undefined && salePrice !== null && salePrice !== '';
+      const numSale = hasSaleInput ? Number(salePrice) : undefined;
 
-      // Ensure valid productId — reuse existing category product _id if matched by name
+      // Resolve or auto-create Category if categoryId is absent / 'NEW'
       let catDoc = null;
-      try {
-        catDoc = await Categories.findById(categoryId);
-      } catch (_) {}
+      if (categoryId && mongoose.Types.ObjectId.isValid(categoryId)) {
+        try { catDoc = await Categories.findById(categoryId); } catch (_) {}
+      }
+      if (!catDoc && categoryName) {
+        const cleanCatName = String(categoryName).trim().replace(/\s+/g, ' ');
+        const allCats = await Categories.find({});
+        catDoc = allCats.find(c => normCatalogKey(c.categoryName || c.name) === normCatalogKey(cleanCatName)) || null;
+        if (!catDoc && cleanCatName) {
+          catDoc = await Categories.create({
+            categoryName: cleanCatName,
+            name: cleanCatName,
+            hsn_sac: String(hsn_sac || '').trim(),
+            tax_rate: 18,
+            products: [],
+          });
+        }
+      }
+      if (!catDoc) continue;
+      categoryId = catDoc._id;
+
+      // Ensure valid productId — match existing category product by name + brand + size
+      const bKey = normCatalogKey(brand || '');
+      const sKey = normCatalogKey(size || '');
+      const targetProdDisplay = size && !String(productName).toLowerCase().includes(String(size).trim().toLowerCase())
+        ? `${String(productName).trim()} (${String(size).trim()})`
+        : String(productName).trim();
+
       if ((!productId || !mongoose.Types.ObjectId.isValid(productId)) && catDoc) {
-        const bKey = normCatalogKey(brand || '');
         const matchedProd = catDoc.products.find((p) => {
-          const sameName = normCatalogKey(p.productName) === normCatalogKey(productName);
-          return bKey ? (sameName && normCatalogKey(p.brand) === bKey) : sameName;
+          const pnKey = normCatalogKey(p.productName);
+          const sameName = pnKey === normCatalogKey(productName) || pnKey === normCatalogKey(targetProdDisplay);
+          if (!sameName) return false;
+          if (bKey && normCatalogKey(p.brand) !== bKey) return false;
+          if (sKey && !String(p.description || '').toLowerCase().includes(String(size).trim().toLowerCase()) && pnKey !== normCatalogKey(targetProdDisplay)) {
+            return false;
+          }
+          return true;
         });
         if (matchedProd) productId = matchedProd._id;
       }
@@ -488,13 +525,18 @@ exports.addVendorRates = async (req, res) => {
         productId,
         price: numBuy,
         buyPrice: numBuy,
-        salePrice: numSale,
         UoM: UoM || 'PCS',
         productName: productName || '',
-        description: description || '',
-        categoryName: categoryName || '',
+        description: description || (size ? `Size: ${size}` : ''),
+        categoryName: catDoc.categoryName || catDoc.name || categoryName || '',
       };
+      // Vendor updates vRate (buyPrice) only; only Admin can set/update cRate (salePrice)
+      if (!isVendorUser && numSale !== undefined) rateUpdate.salePrice = numSale;
       if (brand !== undefined) rateUpdate.brand = String(brand).trim();
+      if (size !== undefined) rateUpdate.size = String(size).trim();
+      if (itemCode !== undefined) rateUpdate.itemCode = String(itemCode).trim();
+      if (hsn_sac !== undefined) rateUpdate.hsn_sac = String(hsn_sac).trim();
+      if (supplyType !== undefined) rateUpdate.supplyType = String(supplyType).trim();
       if (panelType !== undefined) rateUpdate.panelType = String(panelType).trim();
       if (variant !== undefined) rateUpdate.variant = String(variant).trim();
       if (coilThickness !== undefined) rateUpdate.coilThickness = String(coilThickness).trim();
@@ -510,30 +552,34 @@ exports.addVendorRates = async (req, res) => {
 
       // Also ensure product exists in Categories collection
       try {
-        const cat = catDoc || await Categories.findById(categoryId);
+        const cat = catDoc;
         if (cat) {
-          const bKey = normCatalogKey(brand || '');
           const prodInCat = cat.products.find((p) =>
             String(p._id) === String(productId) ||
-            (normCatalogKey(p.productName) === normCatalogKey(productName) && (!bKey || normCatalogKey(p.brand) === bKey))
+            (normCatalogKey(p.productName) === normCatalogKey(targetProdDisplay) && (!bKey || normCatalogKey(p.brand) === bKey))
           );
           if (prodInCat) {
             prodInCat.buyPrice = numBuy;
-            prodInCat.salePrice = numSale;
+            if (!isVendorUser && numSale !== undefined) {
+              prodInCat.salePrice = numSale;
+              if (numSale > 0) prodInCat.price = numSale;
+            }
             if (brand !== undefined && !prodInCat.brand) prodInCat.brand = String(brand).trim();
-            if (numSale > 0) prodInCat.price = numSale;
+            if (itemCode !== undefined && !prodInCat.itemCode) prodInCat.itemCode = String(itemCode).trim();
+            if (hsn_sac && !prodInCat.hsn_sac) prodInCat.hsn_sac = String(hsn_sac).trim();
             await cat.save();
           } else {
             cat.products.push({
               _id: productId,
-              productName: productName.trim(),
+              productName: targetProdDisplay,
               brand: String(brand || '').trim(),
-              description: (description || productName).trim(),
-              hsn_sac: cat.hsn_sac || '',
+              itemCode: String(itemCode || '').trim(),
+              description: (description || (size ? `Size: ${size}` : productName)).trim(),
+              hsn_sac: String(hsn_sac || cat.hsn_sac || '').trim(),
               UoM: UoM || 'PCS',
-              price: numSale,
+              price: !isVendorUser && numSale !== undefined ? numSale : 0,
               buyPrice: numBuy,
-              salePrice: numSale,
+              salePrice: !isVendorUser && numSale !== undefined ? numSale : 0,
               active: true,
             });
             await cat.save();
@@ -558,6 +604,8 @@ exports.getVendorRatesById = async (req, res) => {
     const vendor = await Parties.findById(vendorId).lean();
     if (!vendor) return res.status(404).json({ message: 'Vendor Not Found' });
 
+    const reqRole = String(req.user?.userRole || '').toLowerCase();
+    const isVendorUser = ['vendor', 'supplier', 'contractor', 'partner'].some((k) => reqRole.includes(k));
     const rates = await VendorRates.find({ vendorId }).lean();
     const categories = await Categories.find().lean();
 
@@ -578,21 +626,28 @@ exports.getVendorRatesById = async (req, res) => {
         ? r.salePrice
         : (catProd?.salePrice !== undefined && catProd?.salePrice !== null ? catProd?.salePrice : (catProd?.price || 0));
 
-      grouped[cId].products.push({
+      const entry = {
         productId: r.productId,
-        productName: catProd?.productName || r.productName || 'Product',
-        description: catProd?.description || r.description || '',
-        hsn_sac: catProd?.hsn_sac || cat?.hsn_sac || '',
+        productName: r.productName || catProd?.productName || 'Product',
+        description: r.description || catProd?.description || '',
+        hsn_sac: r.hsn_sac || catProd?.hsn_sac || cat?.hsn_sac || '',
+        itemCode: r.itemCode || catProd?.itemCode || '',
+        size: r.size || '',
+        supplyType: r.supplyType || '',
         price: bPrice,
         buyPrice: bPrice,
-        salePrice: sPrice,
         UoM: r.UoM || catProd?.UoM || 'PCS',
-        brand: r.brand || '',
+        brand: r.brand || catProd?.brand || '',
         panelType: r.panelType || '',
         variant: r.variant || '',
         coilThickness: r.coilThickness || '',
         coreThickness: r.coreThickness || null,
-      });
+      };
+      // Only Admin/non-vendor sees cRate (salePrice); Vendor sees vRate only
+      if (!isVendorUser) {
+        entry.salePrice = sPrice;
+      }
+      grouped[cId].products.push(entry);
     });
 
     res.json({
@@ -607,6 +662,7 @@ exports.getVendorRatesById = async (req, res) => {
       billingAddress: vendor.billingAddress || {},
       productsSold: Array.isArray(vendor.productsSold) ? vendor.productsSold : [],
       coilBrands: Array.isArray(vendor.coilBrands) ? vendor.coilBrands : [],
+      categoryActivities: Array.isArray(vendor.categoryActivities) ? vendor.categoryActivities : [],
       productCost: Object.values(grouped),
     });
   } catch (err) {

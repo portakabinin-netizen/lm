@@ -61,8 +61,12 @@ const vendorRateSchema = new mongoose.Schema(
     buyPrice: { type: Number, default: 0 },
     salePrice: { type: Number, default: 0 },
     UoM: { type: String, default: 'PCS' },
-    // Panel Matrix Metadata (optional, used by web Vendor Rate Portal)
+    // Panel & Multi-Category Metadata (used by web Vendor Portal)
     brand: { type: String, trim: true },
+    size: { type: String, trim: true, default: '' },
+    itemCode: { type: String, trim: true, default: '' },
+    hsn_sac: { type: String, trim: true, default: '' },
+    supplyType: { type: String, trim: true, default: '' },
     panelType: { type: String, trim: true },
     variant: { type: String, trim: true },
     coilThickness: { type: String, trim: true },
@@ -109,6 +113,16 @@ const partySchema = new mongoose.Schema(
     passwordHash: { type: String, select: false },
     productsSold: { type: [String], default: [] },
     coilBrands: { type: [String], default: [] },
+    categoryActivities: {
+      type: [
+        {
+          categoryName: { type: String, trim: true },
+          classification: { type: String, enum: ['Core', 'Ancillary'], default: 'Core' },
+          updatedAt: { type: Date, default: Date.now },
+        },
+      ],
+      default: [],
+    },
   },
   { timestamps: true }
 );
@@ -170,6 +184,7 @@ const employeeSchema = new mongoose.Schema(
     selectedShift: { type: String, trim: true },
     monthlyRate: { type: Number, default: 0 },
     locationId: { type: mongoose.Schema.Types.ObjectId },
+    passwordHash: { type: String, select: false },
   },
   { timestamps: true }
 );
@@ -211,6 +226,7 @@ const leadSchema = new mongoose.Schema(
       ),
     ],
     locationId: { type: mongoose.Schema.Types.ObjectId }, // Link to ProfileMaster.locations._id
+    passwordHash: { type: String, select: false },
     // ── Site Geo Location ──
     location: {
       lat: { type: Number },

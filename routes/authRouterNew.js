@@ -49,6 +49,7 @@ router.post("/reset-password", authController.resetPassword);
 
 router.use(authMiddleware);
 router.get("/me", authController.getMe);
+router.post("/set-portal-password", tenantMiddleware, authController.setPortalPassword);
 router.post("/resolve-guest", authController.resolveGuestRole);
 router.post("/switch-corporate", authController.switchCorporate);
 router.post("/update-profile-image", tenantMiddleware, authController.updateProfileImage);
