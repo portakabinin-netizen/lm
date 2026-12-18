@@ -43,6 +43,7 @@ const categorySchema = new mongoose.Schema(
     name: { type: String, trim: true },
     hsn_sac: { type: String, trim: true },
     tax_rate: { type: Number, default: 18 },
+    margin: { type: Number, default: 15 },
     description: { type: String, trim: true },
     products: { type: [productSubSchema], default: [] },
   },
@@ -60,6 +61,7 @@ const vendorRateSchema = new mongoose.Schema(
     price: { type: Number, default: 0 },
     buyPrice: { type: Number, default: 0 },
     salePrice: { type: Number, default: 0 },
+    margin: { type: Number, default: 15 },
     UoM: { type: String, default: 'PCS' },
     // Panel & Multi-Category Metadata (used by web Vendor Portal)
     brand: { type: String, trim: true },
@@ -89,6 +91,7 @@ const productSchema = new mongoose.Schema(
     standardRate: { type: Number, default: 0 },
     buyPrice: { type: Number, default: 0 },
     salePrice: { type: Number, default: 0 },
+    margin: { type: Number, default: 15 },
     active: { type: Boolean, default: true },
   },
   { timestamps: true }

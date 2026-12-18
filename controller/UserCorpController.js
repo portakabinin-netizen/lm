@@ -1528,7 +1528,20 @@ exports.manageProducts = {
         });
       }
 
-      const prod = new Products({ ...req.body, name: cleanName, brand: cleanBrand });
+      const buyVal = Number(req.body.buyPrice || 0);
+      const marginVal = req.body.margin !== undefined && req.body.margin !== '' ? Number(req.body.margin) : 15;
+      let saleVal = Number(req.body.salePrice || req.body.standardRate || 0);
+      if (buyVal > 0 && saleVal <= 0 && isFinite(marginVal)) {
+        saleVal = Math.round(buyVal * (1 + marginVal / 100) * 100) / 100;
+      }
+      const prod = new Products({
+        ...req.body,
+        name: cleanName,
+        brand: cleanBrand,
+        margin: isFinite(marginVal) ? marginVal : 15,
+        salePrice: saleVal,
+        standardRate: Number(req.body.standardRate) > 0 ? Number(req.body.standardRate) : saleVal,
+      });
       await prod.save();
       res.status(201).json({ success: true, data: prod });
     } catch (err) {
@@ -1559,9 +1572,18 @@ exports.manageProducts = {
         return res.status(409).json({ success: false, message: `Item "${lbl}" already exists in this category.` });
       }
 
+      const buyVal = req.body.buyPrice !== undefined ? Number(req.body.buyPrice || 0) : Number(current.buyPrice || 0);
+      const marginVal = req.body.margin !== undefined && req.body.margin !== '' ? Number(req.body.margin) : (current.margin != null ? Number(current.margin) : 15);
+      const nextPayload = { ...req.body, name: cleanName, brand: cleanBrand, margin: isFinite(marginVal) ? marginVal : 15 };
+      if (buyVal > 0 && (req.body.salePrice === undefined || Number(req.body.salePrice) <= 0) && (req.body.margin !== undefined || req.body.buyPrice !== undefined)) {
+        const calcSale = Math.round(buyVal * (1 + nextPayload.margin / 100) * 100) / 100;
+        nextPayload.salePrice = calcSale;
+        if (req.body.standardRate === undefined || Number(req.body.standardRate) <= 0) nextPayload.standardRate = calcSale;
+      }
+
       const updated = await Products.findByIdAndUpdate(
         req.params.id,
-        { ...req.body, name: cleanName, brand: cleanBrand },
+        nextPayload,
         { new: true }
       );
       res.json({ success: true, data: updated });

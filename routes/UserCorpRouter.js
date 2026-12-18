@@ -15,6 +15,7 @@ const ctrl = require("../controller/UserCorpController");
 const chatCtrl = require("../controller/chatController");
 const financeCtrl = require("../controller/FinanceController");
 const attendanceLockGuard = require("../middleware/attendanceLockGuard");
+const productController = require("../controller/productController");
 
 // Setup Multer for Bulk Uploads
 const storage = multer.memoryStorage();
@@ -24,6 +25,7 @@ const upload = multer({ storage });
  * 🌍 PUBLIC ROUTES
  */
 router.post("/leads/public-inquiry", ctrl.manageLeads.webInquiry);
+router.get("/catalog/public-rates", productController.getPublicCustomerCatalog);
 
 /**
  * 🔒 PROTECTED ROUTES

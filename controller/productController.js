@@ -156,6 +156,13 @@ const getModels = (req) => {
   return req.tenantModels;
 };
 
+function computeCRateFromMargin(vRate, marginPct) {
+  const vr = Number(vRate);
+  const mg = Number(marginPct);
+  if (!isFinite(vr) || vr <= 0 || !isFinite(mg)) return 0;
+  return Math.round(vr * (1 + mg / 100) * 100) / 100;
+}
+
 function normCatalogKey(val) {
   return String(val || '').trim().replace(/\s+/g, ' ').toLowerCase();
 }
@@ -197,6 +204,7 @@ exports.addCategory = async (req, res) => {
     const hsn_sac = (req.body.hsn_sac || '').trim();
     const rawTax = req.body.tax_rate ?? req.body.gst_rate ?? req.body.gstRate;
     const tax_rate = parseGstRateVal(rawTax, inferGstForHsn(hsn_sac, 18));
+    const marginVal = req.body.margin !== undefined && req.body.margin !== '' ? Number(req.body.margin) : 15;
 
     if (!categoryName) return res.status(400).json({ error: 'Category name is required' });
 
@@ -210,6 +218,7 @@ exports.addCategory = async (req, res) => {
       name: categoryName,
       hsn_sac,
       tax_rate,
+      margin: isFinite(marginVal) ? marginVal : 15,
       products: [],
     });
     await newCat.save();
@@ -225,7 +234,7 @@ exports.updateCategory = async (req, res) => {
     const category = await Categories.findById(req.params.categoryId);
     if (!category) return res.status(404).json({ error: 'Category not found' });
 
-    const { categoryName, name, hsn_sac, description, cascadeToProducts } = req.body;
+    const { categoryName, name, hsn_sac, description, margin, cascadeToProducts } = req.body;
     const rawTax = req.body.tax_rate ?? req.body.gst_rate ?? req.body.gstRate;
 
     const nextNameRaw = categoryName !== undefined ? categoryName : name;
@@ -241,6 +250,7 @@ exports.updateCategory = async (req, res) => {
     }
     if (hsn_sac !== undefined) category.hsn_sac = hsn_sac.trim();
     if (rawTax !== undefined && rawTax !== '') category.tax_rate = parseGstRateVal(rawTax, 18);
+    if (margin !== undefined && margin !== '' && isFinite(Number(margin))) category.margin = Number(margin);
     if (description !== undefined) category.description = description.trim();
 
     if (cascadeToProducts && Array.isArray(category.products)) {
@@ -300,9 +310,13 @@ exports.addProduct = async (req, res) => {
       });
     }
 
-    const stdPrice = parseFloat(price ?? salePrice) || 0;
     const buyVal = buyPrice !== undefined && buyPrice !== '' ? parseFloat(buyPrice) || 0 : 0;
-    const saleVal = salePrice !== undefined && salePrice !== '' ? parseFloat(salePrice) || 0 : stdPrice;
+    const marginVal = margin !== undefined && margin !== '' ? Number(margin) : (category.margin != null ? Number(category.margin) : 15);
+    let saleVal = salePrice !== undefined && salePrice !== '' ? parseFloat(salePrice) || 0 : (parseFloat(price) || 0);
+    if (buyVal > 0 && saleVal <= 0) {
+      saleVal = computeCRateFromMargin(buyVal, marginVal);
+    }
+    const stdPrice = parseFloat(price) > 0 ? parseFloat(price) : saleVal;
 
     const newProd = {
       productName: pName,
@@ -311,7 +325,7 @@ exports.addProduct = async (req, res) => {
       description: (description || pName).trim(),
       hsn_sac: (hsn_sac || category.hsn_sac || '').trim(),
       UoM: (UoM || unit || 'PCS').trim(),
-      margin: margin ?? 15,
+      margin: marginVal,
       price: stdPrice,
       buyPrice: buyVal,
       salePrice: saleVal,
@@ -363,17 +377,37 @@ exports.updateProduct = async (req, res) => {
     if (hsn_sac !== undefined) product.hsn_sac = hsn_sac.trim();
     if (UoM !== undefined) product.UoM = UoM.trim();
     if (unit !== undefined && !UoM) product.UoM = unit.trim();
-    if (margin !== undefined) product.margin = Number(margin);
-    if (price !== undefined) product.price = parseFloat(price) || 0;
-    if (buyPrice !== undefined) product.buyPrice = parseFloat(buyPrice) || 0;
-    if (salePrice !== undefined) {
+    if (margin !== undefined && margin !== '') product.margin = Number(margin);
+    if (buyPrice !== undefined && buyPrice !== '') product.buyPrice = parseFloat(buyPrice) || 0;
+    if (salePrice !== undefined && salePrice !== '') {
       product.salePrice = parseFloat(salePrice) || 0;
       if (price === undefined && product.salePrice > 0) product.price = product.salePrice;
+    } else if (product.buyPrice > 0 && (margin !== undefined || buyPrice !== undefined)) {
+      const calcSale = computeCRateFromMargin(product.buyPrice, product.margin ?? category.margin ?? 15);
+      if (calcSale > 0) {
+        product.salePrice = calcSale;
+        product.price = calcSale;
+      }
     }
+    if (price !== undefined && price !== '') product.price = parseFloat(price) || 0;
     if (tax_rate !== undefined && tax_rate !== '') product.tax_rate = parseGstRateVal(tax_rate, 18);
     if (active !== undefined) product.active = active;
 
     await category.save();
+
+    if (margin !== undefined && margin !== '' && isFinite(Number(margin))) {
+      try {
+        const { VendorRates } = getModels(req);
+        const linkedRates = await VendorRates.find({ categoryId: category._id, productId: product._id });
+        for (const vr of linkedRates) {
+          const vRateVal = Number(vr.buyPrice > 0 ? vr.buyPrice : (vr.price || 0));
+          vr.margin = Number(margin);
+          if (vRateVal > 0) vr.salePrice = computeCRateFromMargin(vRateVal, vr.margin);
+          await vr.save();
+        }
+      } catch (_) {}
+    }
+
     res.json({ success: true, message: 'Product updated', data: product });
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -410,15 +444,19 @@ exports.getVendorRatesByCategory = async (req, res) => {
     const reqRole = String(req.user?.userRole || '').toLowerCase();
     const isVendorUser = ['vendor', 'supplier', 'contractor', 'partner'].some((k) => reqRole.includes(k));
     const products = rates.map((r) => {
-      const bPrice = r.buyPrice !== undefined && r.buyPrice !== null ? r.buyPrice : r.price;
-      const sPrice = r.salePrice !== undefined && r.salePrice !== null ? r.salePrice : 0;
+      const bPrice = Number(r.buyPrice !== undefined && r.buyPrice !== null ? r.buyPrice : (r.price || 0));
+      const sPrice = Number(r.salePrice !== undefined && r.salePrice !== null ? r.salePrice : 0);
+      const effMargin = r.margin != null ? Number(r.margin) : 15;
       const obj = {
         productId: r.productId,
         price: bPrice,
         buyPrice: bPrice,
         UoM: r.UoM || 'PCS',
       };
-      if (!isVendorUser) obj.salePrice = sPrice;
+      if (!isVendorUser) {
+        obj.margin = effMargin;
+        obj.salePrice = sPrice > 0 ? sPrice : (bPrice > 0 ? computeCRateFromMargin(bPrice, effMargin) : 0);
+      }
       return obj;
     });
 
@@ -447,6 +485,7 @@ exports.addVendorRates = async (req, res) => {
         price,
         buyPrice,
         salePrice,
+        margin,
         UoM,
         productName,
         description,
@@ -519,19 +558,42 @@ exports.addVendorRates = async (req, res) => {
         productId = new mongoose.Types.ObjectId();
       }
 
+      const existingRate = await VendorRates.findOne({ vendorId, categoryId, productId }).lean();
+      const prodInCat = catDoc ? catDoc.products.find((p) =>
+        String(p._id) === String(productId) ||
+        (normCatalogKey(p.productName) === normCatalogKey(targetProdDisplay) && (!bKey || normCatalogKey(p.brand) === bKey))
+      ) : null;
+
+      let effMargin = !isVendorUser && margin !== undefined && margin !== null && margin !== ''
+        ? Number(margin)
+        : (existingRate?.margin != null
+          ? Number(existingRate.margin)
+          : (prodInCat?.margin != null ? Number(prodInCat.margin) : (catDoc?.margin != null ? Number(catDoc.margin) : 15)));
+      if (!isFinite(effMargin)) effMargin = 15;
+
+      let finalSale = numSale;
+      if (!isVendorUser && finalSale !== undefined && !isNaN(finalSale) && finalSale > 0) {
+        if ((margin === undefined || margin === null || margin === '') && numBuy > 0) {
+          effMargin = Math.round(((finalSale - numBuy) / numBuy) * 10000) / 100;
+        }
+      } else if (numBuy > 0) {
+        // Compute cRate automatically from vRate (numBuy) + Admin-defined margin
+        finalSale = computeCRateFromMargin(numBuy, effMargin);
+      }
+
       const rateUpdate = {
         vendorId,
         categoryId,
         productId,
         price: numBuy,
         buyPrice: numBuy,
+        margin: effMargin,
         UoM: UoM || 'PCS',
         productName: productName || '',
         description: description || (size ? `Size: ${size}` : ''),
         categoryName: catDoc.categoryName || catDoc.name || categoryName || '',
       };
-      // Vendor updates vRate (buyPrice) only; only Admin can set/update cRate (salePrice)
-      if (!isVendorUser && numSale !== undefined) rateUpdate.salePrice = numSale;
+      if (finalSale !== undefined && !isNaN(finalSale)) rateUpdate.salePrice = finalSale;
       if (brand !== undefined) rateUpdate.brand = String(brand).trim();
       if (size !== undefined) rateUpdate.size = String(size).trim();
       if (itemCode !== undefined) rateUpdate.itemCode = String(itemCode).trim();
@@ -550,23 +612,24 @@ exports.addVendorRates = async (req, res) => {
         { upsert: true, new: true }
       );
 
-      // Also ensure product exists in Categories collection
+      // Also ensure product exists in Categories collection with synced cRate & margin
       try {
         const cat = catDoc;
         if (cat) {
-          const prodInCat = cat.products.find((p) =>
+          const targetInCat = cat.products.find((p) =>
             String(p._id) === String(productId) ||
             (normCatalogKey(p.productName) === normCatalogKey(targetProdDisplay) && (!bKey || normCatalogKey(p.brand) === bKey))
           );
-          if (prodInCat) {
-            prodInCat.buyPrice = numBuy;
-            if (!isVendorUser && numSale !== undefined) {
-              prodInCat.salePrice = numSale;
-              if (numSale > 0) prodInCat.price = numSale;
+          if (targetInCat) {
+            targetInCat.buyPrice = numBuy;
+            targetInCat.margin = effMargin;
+            if (finalSale !== undefined && !isNaN(finalSale) && finalSale > 0) {
+              targetInCat.salePrice = finalSale;
+              targetInCat.price = finalSale;
             }
-            if (brand !== undefined && !prodInCat.brand) prodInCat.brand = String(brand).trim();
-            if (itemCode !== undefined && !prodInCat.itemCode) prodInCat.itemCode = String(itemCode).trim();
-            if (hsn_sac && !prodInCat.hsn_sac) prodInCat.hsn_sac = String(hsn_sac).trim();
+            if (brand !== undefined && !targetInCat.brand) targetInCat.brand = String(brand).trim();
+            if (itemCode !== undefined && !targetInCat.itemCode) targetInCat.itemCode = String(itemCode).trim();
+            if (hsn_sac && !targetInCat.hsn_sac) targetInCat.hsn_sac = String(hsn_sac).trim();
             await cat.save();
           } else {
             cat.products.push({
@@ -577,9 +640,10 @@ exports.addVendorRates = async (req, res) => {
               description: (description || (size ? `Size: ${size}` : productName)).trim(),
               hsn_sac: String(hsn_sac || cat.hsn_sac || '').trim(),
               UoM: UoM || 'PCS',
-              price: !isVendorUser && numSale !== undefined ? numSale : 0,
+              margin: effMargin,
+              price: finalSale !== undefined && !isNaN(finalSale) ? finalSale : 0,
               buyPrice: numBuy,
-              salePrice: !isVendorUser && numSale !== undefined ? numSale : 0,
+              salePrice: finalSale !== undefined && !isNaN(finalSale) ? finalSale : 0,
               active: true,
             });
             await cat.save();
@@ -621,10 +685,14 @@ exports.getVendorRatesById = async (req, res) => {
         };
       }
       const catProd = cat?.products?.find((p) => String(p._id) === String(r.productId));
-      const bPrice = r.buyPrice !== undefined && r.buyPrice !== null ? r.buyPrice : r.price;
-      const sPrice = r.salePrice !== undefined && r.salePrice !== null
-        ? r.salePrice
-        : (catProd?.salePrice !== undefined && catProd?.salePrice !== null ? catProd?.salePrice : (catProd?.price || 0));
+      const bPrice = r.buyPrice !== undefined && r.buyPrice !== null ? Number(r.buyPrice) : Number(r.price || 0);
+      const effMargin = r.margin != null
+        ? Number(r.margin)
+        : (catProd?.margin != null ? Number(catProd.margin) : (cat?.margin != null ? Number(cat.margin) : 15));
+      const rawSale = r.salePrice !== undefined && r.salePrice !== null
+        ? Number(r.salePrice)
+        : (catProd?.salePrice !== undefined && catProd?.salePrice !== null ? Number(catProd.salePrice) : Number(catProd?.price || 0));
+      const sPrice = rawSale > 0 ? rawSale : (bPrice > 0 ? computeCRateFromMargin(bPrice, effMargin) : 0);
 
       const entry = {
         productId: r.productId,
@@ -643,8 +711,9 @@ exports.getVendorRatesById = async (req, res) => {
         coilThickness: r.coilThickness || '',
         coreThickness: r.coreThickness || null,
       };
-      // Only Admin/non-vendor sees cRate (salePrice); Vendor sees vRate only
+      // Only Admin/non-vendor sees margin & cRate (salePrice); Vendor sees vRate only
       if (!isVendorUser) {
+        entry.margin = effMargin;
         entry.salePrice = sPrice;
       }
       grouped[cId].products.push(entry);
@@ -921,5 +990,195 @@ exports.uploadBulk = async (req, res) => {
     res.json({ success: true, message: 'Bulk upload completed successfully' });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+};
+
+/**
+ * 🌐 Public Customer Catalog (Category → Products → Items with Customer Rate / cRate ONLY)
+ * Computes cRate strictly from database records (vRate + Admin margin / stored salePrice).
+ * Never exposes vendor buyPrice (vRate), margin %, or supplier details.
+ */
+exports.getPublicCustomerCatalog = async (req, res) => {
+  try {
+    const dbConnector = require('../utils/dbConnector');
+    const { getTenantModels } = require('../models/TenantModels');
+    const dbName = String(
+      req.headers['x-tenant-id'] ||
+      req.query.dbName ||
+      process.env.DEFAULT_TENANT_DB ||
+      '41414546483437393441'
+    ).trim();
+
+    const conn = await dbConnector.getTenantConnection(dbName);
+    const { Categories, Products, VendorRates } = getTenantModels(conn);
+    const [cats, invItems, vRates] = await Promise.all([
+      Categories.find({}).sort({ categoryName: 1 }).lean(),
+      Products.find({ active: { $ne: false } }).sort({ name: 1 }).lean(),
+      VendorRates.find({}).sort({ updatedAt: -1 }).lean(),
+    ]);
+
+    const catById = new Map();
+    const catByKey = new Map();
+    cats.forEach((c) => {
+      catById.set(String(c._id), c);
+      catByKey.set(normCatalogKey(c.categoryName || c.name), c);
+    });
+
+    // Build deduplicated public item list with cRate computed from database vRate + Admin margin
+    const publicItemsByKey = new Map();
+    const upsertPublicItem = (row) => {
+      const k = [
+        normCatalogKey(row.category),
+        normCatalogKey(row.product),
+        normCatalogKey(row.name),
+        normCatalogKey(row.brand),
+      ].join('|');
+      const existing = publicItemsByKey.get(k);
+      if (!existing || (existing.cRate <= 0 && row.cRate > 0) || (row.cRate > 0 && row.cRate < existing.cRate)) {
+        publicItemsByKey.set(k, row);
+      }
+    };
+
+    // 1. Inventory Master Items (Products collection) -> compute cRate from salePrice/standardRate or buyPrice + margin
+    invItems.forEach((it) => {
+      const cat = catById.get(String(it.categoryId || '')) || catByKey.get(normCatalogKey(it.categoryName));
+      const catName = cat?.categoryName || cat?.name || it.categoryName || 'General';
+      const rawDesc = String(it.description || '');
+      const prodMatch = rawDesc.match(/^\[Product:\s*([^\]]+)\]/i);
+      const prodName = prodMatch ? prodMatch[1].trim() : (cat?.products?.[0]?.productName || it.name || 'Standard');
+      const cleanDesc = rawDesc.replace(/^\[Product:\s*([^\]]+)\]\s*/i, '').trim();
+      const buyVal = Number(it.buyPrice || 0);
+      const marginVal = it.margin != null ? Number(it.margin) : (cat?.margin != null ? Number(cat.margin) : 15);
+      let cRate = Number(it.salePrice > 0 ? it.salePrice : (it.standardRate > 0 ? it.standardRate : 0));
+      if (cRate <= 0 && buyVal > 0) {
+        cRate = computeCRateFromMargin(buyVal, marginVal);
+      }
+      upsertPublicItem({
+        id: String(it._id),
+        _id: String(it._id),
+        categoryId: String(cat?._id || it.categoryId || ''),
+        category: catName,
+        categoryName: catName,
+        product: prodName,
+        name: it.brand ? `${it.name} (${it.brand})` : (it.name || prodName),
+        brand: it.brand || '',
+        itemCode: it.itemCode || '',
+        hsnCode: it.hsn_sac || cat?.hsn_sac || '',
+        hsn_sac: it.hsn_sac || cat?.hsn_sac || '',
+        gstRate: it.tax_rate != null ? Number(it.tax_rate) : (cat?.tax_rate != null ? Number(cat.tax_rate) : 18),
+        tax_rate: it.tax_rate != null ? Number(it.tax_rate) : (cat?.tax_rate != null ? Number(cat.tax_rate) : 18),
+        unit: it.unit || 'PCS',
+        description: cleanDesc,
+        cRate,
+      });
+    });
+
+    // 2. VendorRates (vRate + Admin-defined margin => cRate) — NEVER exposes buyPrice/vendorId/margin
+    vRates.forEach((vr) => {
+      const cat = catById.get(String(vr.categoryId || '')) || catByKey.get(normCatalogKey(vr.categoryName));
+      const catName = cat?.categoryName || cat?.name || vr.categoryName || 'General';
+      const catProd = cat?.products?.find((p) => String(p._id) === String(vr.productId));
+      const vRateVal = Number(vr.buyPrice > 0 ? vr.buyPrice : (vr.price || 0));
+      const effMargin = vr.margin != null
+        ? Number(vr.margin)
+        : (catProd?.margin != null ? Number(catProd.margin) : (cat?.margin != null ? Number(cat.margin) : 15));
+      let cRate = Number(vr.salePrice > 0 ? vr.salePrice : (catProd?.salePrice > 0 ? catProd.salePrice : (catProd?.price > 0 ? catProd.price : 0)));
+      if (cRate <= 0 && vRateVal > 0) {
+        cRate = computeCRateFromMargin(vRateVal, effMargin);
+      }
+      if (cRate <= 0) return;
+
+      const rawName = String(vr.productName || catProd?.productName || 'Item').trim();
+      const baseProd = rawName.includes('|') ? rawName.split('|')[0].trim() : rawName;
+      const specLabel = vr.size
+        ? `${rawName}${rawName.toLowerCase().includes(vr.size.toLowerCase()) ? '' : ` (${vr.size})`}`
+        : rawName;
+      const fullLabel = vr.brand && !specLabel.toLowerCase().includes(vr.brand.toLowerCase())
+        ? `${specLabel} - ${vr.brand}`
+        : specLabel;
+
+      upsertPublicItem({
+        id: String(vr.productId || vr._id),
+        _id: String(vr.productId || vr._id),
+        categoryId: String(cat?._id || vr.categoryId || ''),
+        category: catName,
+        categoryName: catName,
+        product: baseProd,
+        name: fullLabel,
+        brand: vr.brand || catProd?.brand || '',
+        itemCode: vr.itemCode || catProd?.itemCode || '',
+        hsnCode: vr.hsn_sac || catProd?.hsn_sac || cat?.hsn_sac || '',
+        hsn_sac: vr.hsn_sac || catProd?.hsn_sac || cat?.hsn_sac || '',
+        gstRate: catProd?.tax_rate != null ? Number(catProd.tax_rate) : (cat?.tax_rate != null ? Number(cat.tax_rate) : 18),
+        tax_rate: catProd?.tax_rate != null ? Number(catProd.tax_rate) : (cat?.tax_rate != null ? Number(cat.tax_rate) : 18),
+        unit: vr.UoM || catProd?.UoM || 'PCS',
+        description: vr.description || catProd?.description || '',
+        cRate,
+      });
+    });
+
+    // 3. Category Products (Tier 2 Categories.products[]) with cRate from salePrice/price or buyPrice + margin
+    cats.forEach((c) => {
+      const catId = String(c._id);
+      const catName = c.categoryName || c.name || 'Category';
+      (c.products || [])
+        .filter((p) => p.active !== false)
+        .forEach((p) => {
+          const buyVal = Number(p.buyPrice || 0);
+          const marginVal = p.margin != null ? Number(p.margin) : (c.margin != null ? Number(c.margin) : 15);
+          let cRate = Number(p.salePrice > 0 ? p.salePrice : (p.price > 0 ? p.price : 0));
+          if (cRate <= 0 && buyVal > 0) {
+            cRate = computeCRateFromMargin(buyVal, marginVal);
+          }
+          const rawName = String(p.productName || 'Product').trim();
+          const baseProd = rawName.includes('|') ? rawName.split('|')[0].trim() : rawName;
+          const label = p.brand && !rawName.toLowerCase().includes(p.brand.toLowerCase())
+            ? `${rawName} (${p.brand})`
+            : rawName;
+          upsertPublicItem({
+            id: String(p._id),
+            _id: String(p._id),
+            categoryId: catId,
+            category: catName,
+            categoryName: catName,
+            product: baseProd,
+            name: label,
+            brand: p.brand || '',
+            itemCode: p.itemCode || '',
+            hsnCode: p.hsn_sac || c.hsn_sac || '',
+            hsn_sac: p.hsn_sac || c.hsn_sac || '',
+            gstRate: p.tax_rate != null ? Number(p.tax_rate) : (c.tax_rate != null ? Number(c.tax_rate) : 18),
+            tax_rate: p.tax_rate != null ? Number(p.tax_rate) : (c.tax_rate != null ? Number(c.tax_rate) : 18),
+            unit: p.UoM || 'PCS',
+            description: p.description || '',
+            cRate,
+          });
+        });
+    });
+
+    const itemList = Array.from(publicItemsByKey.values());
+    const outCats = cats.map((c) => {
+      const cId = String(c._id);
+      const cName = c.categoryName || c.name || 'Category';
+      const matchedItems = itemList.filter(
+        (it) => it.categoryId === cId || normCatalogKey(it.categoryName) === normCatalogKey(cName)
+      );
+      return {
+        _id: cId,
+        name: cName,
+        categoryName: cName,
+        hsnCode: c.hsn_sac || '',
+        hsn_sac: c.hsn_sac || '',
+        gstRate: c.tax_rate != null ? Number(c.tax_rate) : 18,
+        tax_rate: c.tax_rate != null ? Number(c.tax_rate) : 18,
+        description: c.description || '',
+        products: [...new Set(matchedItems.map((it) => it.product).filter(Boolean))],
+        items: matchedItems,
+      };
+    });
+
+    res.json({ success: true, source: 'database', categories: outCats, items: itemList });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
   }
 };
