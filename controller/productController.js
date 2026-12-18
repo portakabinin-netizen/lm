@@ -163,6 +163,38 @@ function computeCRateFromMargin(vRate, marginPct) {
   return Math.round(vr * (1 + mg / 100) * 100) / 100;
 }
 
+function resolvePufPanelHierarchy(rawCatName, rawItemName, meta = {}) {
+  const catStr = String(rawCatName || '').trim();
+  const itemStr = String(rawItemName || '').trim();
+  const supStr = String(meta.supplyType || '').trim();
+  const combo = `${catStr} ${supStr} ${meta.panelType || ''} ${meta.variant || ''} ${itemStr}`.toLowerCase();
+
+  let panelProduct = '';
+  if (/crest[_\s-]*30/.test(combo)) panelProduct = 'Roof Crest 30';
+  else if (/crest[_\s-]*35/.test(combo)) panelProduct = 'Roof Crest 35';
+  else if (/without[_\s-]*camlock/.test(combo)) panelProduct = 'Wall Without Camlock';
+  else if (/with[_\s-]*camlock/.test(combo) || (catStr.toLowerCase().includes('wall') && catStr.toLowerCase().includes('camlock'))) {
+    panelProduct = 'Wall With Camlock';
+  }
+
+  const isLegacyPanelCat = /^(roof|wall)\s*[–\-]\s*(crest\s*30|crest\s*35|with\s*camlock|without\s*camlock)$/i.test(catStr);
+  if (panelProduct) {
+    let spec = itemStr;
+    // Strip leading product label if already prefixed (e.g. "Roof Crest 30 | JSW | 0.35/0.35 | 30mm")
+    spec = spec.replace(/^(Roof\s*[–\-]?\s*Crest\s*(?:30|35)|Wall\s*[–\-]?\s*With(?:out)?\s*Camlock)\s*\|\s*/i, '').trim();
+    if (!spec && meta.brand && meta.coilThickness && meta.coreThickness) {
+      spec = `${meta.brand} | ${meta.coilThickness} | ${meta.coreThickness}mm`;
+    }
+    return {
+      category: (isLegacyPanelCat || !catStr || /puf/i.test(catStr)) ? 'PUF Insulated Panels' : catStr,
+      product: panelProduct,
+      spec: spec || itemStr,
+      isLegacyPanelCat,
+    };
+  }
+  return null;
+}
+
 function normCatalogKey(val) {
   return String(val || '').trim().replace(/\s+/g, ' ').toLowerCase();
 }
@@ -1089,10 +1121,26 @@ exports.getPublicCustomerCatalog = async (req, res) => {
       if (cRate <= 0) return;
 
       const rawName = String(vr.productName || catProd?.productName || 'Item').trim();
-      const baseProd = rawName.includes('|') ? rawName.split('|')[0].trim() : rawName;
+      let finalCat = catName;
+      let baseProd = rawName.includes('|') ? rawName.split('|')[0].trim() : rawName;
+      let specBase = rawName;
+      const pufMapped = resolvePufPanelHierarchy(catName, rawName, {
+        supplyType: vr.supplyType,
+        panelType: vr.panelType,
+        variant: vr.variant,
+        brand: vr.brand,
+        coilThickness: vr.coilThickness,
+        coreThickness: vr.coreThickness,
+      });
+      if (pufMapped) {
+        finalCat = pufMapped.category;
+        baseProd = pufMapped.product;
+        specBase = pufMapped.spec;
+      }
+
       const specLabel = vr.size
-        ? `${rawName}${rawName.toLowerCase().includes(vr.size.toLowerCase()) ? '' : ` (${vr.size})`}`
-        : rawName;
+        ? `${specBase}${specBase.toLowerCase().includes(vr.size.toLowerCase()) ? '' : ` (${vr.size})`}`
+        : specBase;
       const fullLabel = vr.brand && !specLabel.toLowerCase().includes(vr.brand.toLowerCase())
         ? `${specLabel} - ${vr.brand}`
         : specLabel;
@@ -1101,8 +1149,8 @@ exports.getPublicCustomerCatalog = async (req, res) => {
         id: String(vr.productId || vr._id),
         _id: String(vr.productId || vr._id),
         categoryId: String(cat?._id || vr.categoryId || ''),
-        category: catName,
-        categoryName: catName,
+        category: finalCat,
+        categoryName: finalCat,
         product: baseProd,
         name: fullLabel,
         brand: vr.brand || catProd?.brand || '',
@@ -1131,16 +1179,24 @@ exports.getPublicCustomerCatalog = async (req, res) => {
             cRate = computeCRateFromMargin(buyVal, marginVal);
           }
           const rawName = String(p.productName || 'Product').trim();
-          const baseProd = rawName.includes('|') ? rawName.split('|')[0].trim() : rawName;
-          const label = p.brand && !rawName.toLowerCase().includes(p.brand.toLowerCase())
-            ? `${rawName} (${p.brand})`
-            : rawName;
+          let finalCat = catName;
+          let baseProd = rawName.includes('|') ? rawName.split('|')[0].trim() : rawName;
+          let specBase = rawName;
+          const pufMapped = resolvePufPanelHierarchy(catName, rawName, { brand: p.brand });
+          if (pufMapped) {
+            finalCat = pufMapped.category;
+            baseProd = pufMapped.product;
+            specBase = pufMapped.spec;
+          }
+          const label = p.brand && !specBase.toLowerCase().includes(p.brand.toLowerCase())
+            ? `${specBase} (${p.brand})`
+            : specBase;
           upsertPublicItem({
             id: String(p._id),
             _id: String(p._id),
             categoryId: catId,
-            category: catName,
-            categoryName: catName,
+            category: finalCat,
+            categoryName: finalCat,
             product: baseProd,
             name: label,
             brand: p.brand || '',
@@ -1157,14 +1213,23 @@ exports.getPublicCustomerCatalog = async (req, res) => {
     });
 
     const itemList = Array.from(publicItemsByKey.values());
-    const outCats = cats.map((c) => {
-      const cId = String(c._id);
-      const cName = c.categoryName || c.name || 'Category';
-      const matchedItems = itemList.filter(
-        (it) => it.categoryId === cId || normCatalogKey(it.categoryName) === normCatalogKey(cName)
-      );
-      return {
-        _id: cId,
+    const mergedCatsMap = new Map();
+    cats.forEach((c) => {
+      const rawCatName = c.categoryName || c.name || 'Category';
+      const pufCat = resolvePufPanelHierarchy(rawCatName, '', {});
+      const cName = pufCat ? pufCat.category : rawCatName;
+      const cKey = normCatalogKey(cName);
+      const matchedItems = itemList.filter((it) => normCatalogKey(it.categoryName) === cKey);
+      const existing = mergedCatsMap.get(cKey);
+      if (existing) {
+        if (!existing.hsnCode && c.hsn_sac) {
+          existing.hsnCode = c.hsn_sac;
+          existing.hsn_sac = c.hsn_sac;
+        }
+        return;
+      }
+      mergedCatsMap.set(cKey, {
+        _id: String(c._id),
         name: cName,
         categoryName: cName,
         hsnCode: c.hsn_sac || '',
@@ -1174,8 +1239,9 @@ exports.getPublicCustomerCatalog = async (req, res) => {
         description: c.description || '',
         products: [...new Set(matchedItems.map((it) => it.product).filter(Boolean))],
         items: matchedItems,
-      };
+      });
     });
+    const outCats = Array.from(mergedCatsMap.values());
 
     res.json({ success: true, source: 'database', categories: outCats, items: itemList });
   } catch (err) {
